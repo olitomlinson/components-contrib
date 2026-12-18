@@ -92,7 +92,7 @@ func ParseMetadata(props map[string]string, requireConsumerID bool) (Metadata, e
 	case requireConsumerID && md.ConsumerID == "":
 		return md, errors.New("consumerID is required")
 	}
-	return md, md.SubscriptionOptions.parse(props)
+	return md, md.parse(props)
 }
 
 // ParseSubscription returns the defaults overridden by a subscription's metadata, validated.

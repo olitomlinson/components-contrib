@@ -1304,10 +1304,6 @@ github.com/oklog/oklog v0.3.2/go.mod h1:FCV+B7mhrz4o+ueLpx+KqkyXRGMWOYEvfiXtdGtb
 github.com/oklog/run v1.0.0/go.mod h1:dlhp/R75TPv97u0XWUtDeV/lRKWPKSdTuV0TZvrmrQA=
 github.com/oklog/ulid v1.3.1/go.mod h1:CirwcVhetQ6Lv90oh/F+FBtV6XMibvdAFo93nm5qn4U=
 github.com/olekukonko/tablewriter v0.0.0-20170122224234-a0225b3f23b5/go.mod h1:vsDQFd/mU46D+Z4whnwzcISnGGzXWMclvtLoiIKAKIo=
-github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.3 h1:lX7q+4M2a1YNMc39s9YWQ1qUj0rltP1J+1beg6trRQY=
-github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.3/go.mod h1:tVqUEMGzUfd13GBwDVEBp1kOjP669en8tO+CcsXj/lg=
-github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.7.0.20261218003444-875ffd8970e7 h1:NyAmLzW/mqfNgJzHrrv1gY5nKsg4gRDRpKmHML78emY=
-github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.7.0.20261218003444-875ffd8970e7/go.mod h1:tVqUEMGzUfd13GBwDVEBp1kOjP669en8tO+CcsXj/lg=
 github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.8 h1:3hGiXzplRfHetD3TtfHKWswLXf/18FgaZh/2qJSFVtg=
 github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.8/go.mod h1:tVqUEMGzUfd13GBwDVEBp1kOjP669en8tO+CcsXj/lg=
 github.com/onsi/ginkgo v1.6.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=
