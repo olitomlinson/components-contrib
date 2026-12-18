@@ -126,6 +126,59 @@ func TestPublishRejectsAnInvalidPriority(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPublishPassesDeliverAtInUTC(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	err := ps.Publish(t.Context(), &pubsub.PublishRequest{Topic: "orders", Data: []byte(`1`), Metadata: map[string]string{"deliverAt": "2026-11-09T10:05:00+01:00"}})
+	require.NoError(t, err)
+
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Equal(t, []string{"2026-11-09T09:05:00Z"}, f.DeliverAts)
+	})
+}
+
+func TestPublishWithoutDeliverAtSendsNone(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	require.NoError(t, ps.Publish(t.Context(), &pubsub.PublishRequest{Topic: "orders", Data: []byte(`1`)}))
+
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Equal(t, []string{""}, f.DeliverAts)
+	})
+}
+
+func TestPublishRejectsAnInvalidDeliverAt(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	err := ps.Publish(t.Context(), &pubsub.PublishRequest{Topic: "orders", Data: []byte(`1`), Metadata: map[string]string{"deliverAt": "tomorrow"}})
+
+	require.Error(t, err)
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Empty(t, f.DeliverAts)
+	})
+}
+
+func TestBulkPublishPassesEachEntrysDeliverAt(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	_, err := ps.BulkPublish(t.Context(), &pubsub.BulkPublishRequest{
+		Topic: "orders",
+		Entries: []pubsub.BulkMessageEntry{
+			{EntryId: "1", Event: []byte(`1`), Metadata: map[string]string{"deliverAt": "2026-11-09T09:05:00Z"}},
+			{EntryId: "2", Event: []byte(`2`)},
+		},
+	})
+	require.NoError(t, err)
+
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Equal(t, []string{"2026-11-09T09:05:00Z", ""}, f.DeliverAts)
+	})
+}
+
 func TestBulkPublishSendsEveryEntryInOneCall(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, nil)

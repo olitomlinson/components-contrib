@@ -38,6 +38,7 @@ import (
 
 const (
 	priorityKey   = "priority"
+	deliverAtKey  = "deliverAt"
 	settleTimeout = 30 * time.Second
 	// The most lock renewals in flight at once.
 	maxConcurrentRenewals = 20
@@ -428,6 +429,13 @@ func enqueueItem(data []byte, contentType *string, md map[string]string) (mq.Enq
 			return item, fmt.Errorf("daprmq: invalid %s metadata %q: must be a non-negative integer", priorityKey, p)
 		}
 		item.Priority = &priority
+	}
+	if s, ok := md[deliverAtKey]; ok {
+		deliverAt, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return item, fmt.Errorf("daprmq: invalid %s metadata %q: must be an RFC 3339 time", deliverAtKey, s)
+		}
+		item.DeliverAt = deliverAt
 	}
 	return item, nil
 }

@@ -31,6 +31,7 @@ type Fake struct {
 
 	Published   map[string][]json.RawMessage // topic -> published items
 	Priorities  []int                        // priority of every published or enqueued item
+	DeliverAts  []string                     // deliverAt of every published or enqueued item, "" when unset
 	Subscribers map[string]int               // "topic/subscriber" -> subscribe calls
 	Queues      map[string][]json.RawMessage // queue -> items waiting
 	Acked       []string
@@ -95,8 +96,9 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var items struct {
 		Items []struct {
-			Item     json.RawMessage `json:"item"`
-			Priority int             `json:"priority"`
+			Item      json.RawMessage `json:"item"`
+			Priority  int             `json:"priority"`
+			DeliverAt string          `json:"deliverAt"`
 		} `json:"items"`
 	}
 
@@ -106,6 +108,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, it := range items.Items {
 			f.Published[parts[1]] = append(f.Published[parts[1]], it.Item)
 			f.Priorities = append(f.Priorities, it.Priority)
+			f.DeliverAts = append(f.DeliverAts, it.DeliverAt)
 		}
 		reply(http.StatusAccepted, map[string]any{"accepted": true, "publishId": "p", "sequence": 1})
 
@@ -123,6 +126,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, it := range items.Items {
 			f.Queues[parts[1]] = append(f.Queues[parts[1]], it.Item)
 			f.Priorities = append(f.Priorities, it.Priority)
+			f.DeliverAts = append(f.DeliverAts, it.DeliverAt)
 		}
 		reply(http.StatusOK, map[string]any{"success": true, "itemsEnqueued": len(items.Items)})
 
