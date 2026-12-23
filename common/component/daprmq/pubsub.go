@@ -15,6 +15,12 @@ limitations under the License.
 // Dapr topic to DaprMQ: where a publish goes, and which queue a subscriber consumes. The subscriber
 // polls that queue with locked dequeues, renewing each lock until the message is settled: a message
 // the handler accepts is acknowledged, one it fails is nacked for redelivery.
+//
+// Publish metadata is stored as the item's DaprMQ application properties, except the reserved keys
+// priority and deliverAt, which set the item's priority and scheduled delivery, and empty values.
+// Keys that differ only in case are rejected by the server. A subscriber receives each property as
+// metadata.<key>; traceparent and tracestate are also given under their plain keys. The delivery
+// count is added as metadata.DeliveryCount.
 package daprmq
 
 import (
@@ -37,9 +43,15 @@ import (
 )
 
 const (
-	priorityKey   = "priority"
-	deliverAtKey  = "deliverAt"
-	settleTimeout = 30 * time.Second
+	priorityKey  = "priority"
+	deliverAtKey = "deliverAt"
+	// metadataPrefix marks the metadata keys delivered to a subscriber.
+	metadataPrefix = "metadata."
+	traceparentKey = "traceparent"
+	tracestateKey  = "tracestate"
+	// deliveryCountKey carries a message's delivery count to the app.
+	deliveryCountKey = metadataPrefix + "DeliveryCount"
+	settleTimeout    = 30 * time.Second
 	// The most lock renewals in flight at once.
 	maxConcurrentRenewals = 20
 )
@@ -198,7 +210,7 @@ func (d *PubSub) poll(ctx context.Context, sub *subscription, topic, queueID str
 	bo := newBackOff()
 	options := &mq.DequeueLockedOptions{
 		Count:                   sub.DequeueCount,
-		TTL:                     sub.LockTTL,
+		LockTTL:                 sub.LockTTL,
 		AllowCompetingConsumers: sub.AllowCompetingConsumers,
 	}
 
@@ -271,7 +283,7 @@ func (d *PubSub) handle(ctx context.Context, sub *subscription, topic, queueID s
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 
-	msg, err := unwrap(item.Item, topic)
+	msg, err := unwrap(item.Item, topic, item.ApplicationProperties)
 	if err != nil {
 		locks.remove(item.LockID)
 		d.logger.Errorf("daprmq: dead-lettering undecodable message from %s: %v", queueID, err)
@@ -280,6 +292,7 @@ func (d *PubSub) handle(ctx context.Context, sub *subscription, topic, queueID s
 		}
 		return
 	}
+	setDeliveryCount(msg, item.DeliveryCount)
 
 	handlerErr := ctx.Err()
 	if handlerErr == nil {
@@ -385,16 +398,16 @@ func (d *PubSub) Close() error {
 }
 
 // envelope carries a message as a DaprMQ item, which must be JSON: a JSON payload (such as a
-// CloudEvent) is kept as JSON in Data, anything else is base64-encoded in DataBase64.
+// CloudEvent) is kept as JSON in Data, anything else is base64-encoded in DataBase64. Publish
+// metadata travels as the item's application properties, not in the envelope.
 type envelope struct {
-	Data        json.RawMessage   `json:"data,omitempty"`
-	DataBase64  []byte            `json:"dataBase64,omitempty"`
-	ContentType string            `json:"contentType,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	DataBase64  []byte          `json:"dataBase64,omitempty"`
+	ContentType string          `json:"contentType,omitempty"`
 }
 
-func wrap(data []byte, contentType *string, md map[string]string) envelope {
-	e := envelope{Metadata: md}
+func wrap(data []byte, contentType *string) envelope {
+	var e envelope
 	if contentType != nil {
 		e.ContentType = *contentType
 	}
@@ -406,12 +419,13 @@ func wrap(data []byte, contentType *string, md map[string]string) envelope {
 	return e
 }
 
-func unwrap(raw json.RawMessage, topic string) (*pubsub.NewMessage, error) {
+// unwrap turns an item back into a message, with its application properties as the message metadata.
+func unwrap(raw json.RawMessage, topic string, properties map[string]string) (*pubsub.NewMessage, error) {
 	var e envelope
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, err
 	}
-	msg := &pubsub.NewMessage{Topic: topic, Data: e.DataBase64, Metadata: e.Metadata}
+	msg := &pubsub.NewMessage{Topic: topic, Data: e.DataBase64, Metadata: deliveryMetadata(properties)}
 	if e.Data != nil {
 		msg.Data = e.Data
 	}
@@ -421,8 +435,51 @@ func unwrap(raw json.RawMessage, topic string) (*pubsub.NewMessage, error) {
 	return msg, nil
 }
 
+// deliveryMetadata is the metadata a subscriber sees: each property under a metadata. prefix, as
+// Service Bus and RabbitMQ deliver theirs. The trace context is also given under its plain key, where
+// the runtime looks for it on a raw payload. Nil when there are no properties.
+func deliveryMetadata(properties map[string]string) map[string]string {
+	if len(properties) == 0 {
+		return nil
+	}
+	md := make(map[string]string, len(properties)+2)
+	for k, v := range properties {
+		md[metadataPrefix+k] = v
+	}
+	for _, k := range []string{traceparentKey, tracestateKey} {
+		if v, ok := properties[k]; ok {
+			md[k] = v
+		}
+	}
+	return md
+}
+
+// setDeliveryCount gives the app the message's delivery count, as Service Bus does.
+func setDeliveryCount(msg *pubsub.NewMessage, count int) {
+	if msg.Metadata == nil {
+		msg.Metadata = map[string]string{}
+	}
+	msg.Metadata[deliveryCountKey] = strconv.Itoa(count)
+}
+
+// applicationProperties is the publish metadata stored with the item: all of it but the reserved
+// keys, which drive the enqueue instead, and empty values. Nil when nothing is left.
+func applicationProperties(md map[string]string) map[string]string {
+	var properties map[string]string
+	for k, v := range md {
+		if v == "" || k == priorityKey || k == deliverAtKey {
+			continue
+		}
+		if properties == nil {
+			properties = map[string]string{}
+		}
+		properties[k] = v
+	}
+	return properties
+}
+
 func enqueueItem(data []byte, contentType *string, md map[string]string) (mq.EnqueueItem, error) {
-	item := mq.EnqueueItem{Item: wrap(data, contentType, md)}
+	item := mq.EnqueueItem{Item: wrap(data, contentType), ApplicationProperties: applicationProperties(md)}
 	if p, ok := md[priorityKey]; ok {
 		priority, err := strconv.Atoi(p)
 		if err != nil || priority < 0 {

@@ -79,7 +79,7 @@ func (s *fakeStream) isClosed() bool {
 
 // deliver queues a delivery whose item is the envelope for data.
 func (s *fakeStream) deliver(lockID, data string, deliveryCount int) {
-	item, _ := json.Marshal(wrap([]byte(data), nil, nil))
+	item, _ := json.Marshal(wrap([]byte(data), nil))
 	s.deliveries <- &fakeDelivery{lockID: lockID, item: item, deliveryCount: deliveryCount, stream: s}
 }
 
@@ -87,15 +87,17 @@ type fakeDelivery struct {
 	lockID        string
 	item          json.RawMessage
 	deliveryCount int
+	properties    map[string]string
 	stream        *fakeStream
 }
 
-func (d *fakeDelivery) LockID() string        { return d.lockID }
-func (d *fakeDelivery) Item() json.RawMessage { return d.item }
-func (d *fakeDelivery) DeliveryCount() int    { return d.deliveryCount }
-func (d *fakeDelivery) Ack() error            { return d.settle("ack") }
-func (d *fakeDelivery) Nack() error           { return d.settle("nack") }
-func (d *fakeDelivery) DeadLetter() error     { return d.settle("deadletter") }
+func (d *fakeDelivery) LockID() string                           { return d.lockID }
+func (d *fakeDelivery) Item() json.RawMessage                    { return d.item }
+func (d *fakeDelivery) DeliveryCount() int                       { return d.deliveryCount }
+func (d *fakeDelivery) ApplicationProperties() map[string]string { return d.properties }
+func (d *fakeDelivery) Ack() error                               { return d.settle("ack") }
+func (d *fakeDelivery) Nack() error                              { return d.settle("nack") }
+func (d *fakeDelivery) DeadLetter() error                        { return d.settle("deadletter") }
 func (d *fakeDelivery) settle(how string) error {
 	if d.stream.isClosed() {
 		return errors.New("stream is closed")
@@ -366,4 +368,24 @@ func TestSubscribeRejectsInvalidSubscriptionMetadata(t *testing.T) {
 	}, func(context.Context, *pubsub.NewMessage) error { return nil })
 
 	require.Error(t, err)
+}
+
+func TestStreamModeDeliversApplicationPropertiesAsPrefixedMetadata(t *testing.T) {
+	stream := newFakeStream()
+	ps, _ := newStreamComponent(t, nil, stream)
+	item, _ := json.Marshal(wrap([]byte(`1`), nil))
+	stream.deliveries <- &fakeDelivery{lockID: "L1", item: item, deliveryCount: 2, properties: map[string]string{"tenant": "acme"}, stream: stream}
+
+	received := make(chan map[string]string, 1)
+	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(_ context.Context, msg *pubsub.NewMessage) error {
+		received <- msg.Metadata
+		return nil
+	}))
+
+	select {
+	case md := <-received:
+		assert.Equal(t, map[string]string{"metadata.tenant": "acme", "metadata.DeliveryCount": "2"}, md)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no delivery")
+	}
 }

@@ -79,23 +79,23 @@ func TestEnvelopeRoundTripsJSONAndBinaryPayloads(t *testing.T) {
 		"text":   []byte("hello"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			item := wrap(data, ptr.Of("application/x-test"), map[string]string{"k": "v"})
+			item := wrap(data, ptr.Of("application/x-test"))
 			raw, err := json.Marshal(item)
 			require.NoError(t, err)
 
-			msg, err := unwrap(raw, "orders")
+			msg, err := unwrap(raw, "orders", nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, data, msg.Data)
 			assert.Equal(t, "orders", msg.Topic)
 			assert.Equal(t, "application/x-test", *msg.ContentType)
-			assert.Equal(t, map[string]string{"k": "v"}, msg.Metadata)
+			assert.Empty(t, msg.Metadata)
 		})
 	}
 }
 
 func TestEnvelopeKeepsJSONPayloadsAsJSON(t *testing.T) {
-	raw, err := json.Marshal(wrap([]byte(`{"a":1}`), nil, nil))
+	raw, err := json.Marshal(wrap([]byte(`{"a":1}`), nil))
 	require.NoError(t, err)
 
 	assert.JSONEq(t, `{"data":{"a":1}}`, string(raw))
@@ -113,7 +113,7 @@ func TestPublishSendsTheWrappedMessageToTheEntity(t *testing.T) {
 
 	fake.Snapshot(func(f *daprmqtest.Fake) {
 		require.Len(t, f.Queues["orders"], 1)
-		assert.JSONEq(t, `{"data":{"id":1},"contentType":"application/json","metadata":{"priority":"0"}}`, string(f.Queues["orders"][0]))
+		assert.JSONEq(t, `{"data":{"id":1},"contentType":"application/json"}`, string(f.Queues["orders"][0]))
 		assert.Equal(t, []int{0}, f.Priorities)
 	})
 }
@@ -219,7 +219,7 @@ func TestSubscribeAcksHandledMessagesAndNacksFailedOnes(t *testing.T) {
 	ps := newTestComponent(t, fake, nil)
 	queueID := "orders"
 	for _, data := range []string{`"ok"`, `"fail"`} {
-		raw, _ := json.Marshal(wrap([]byte(data), nil, nil))
+		raw, _ := json.Marshal(wrap([]byte(data), nil))
 		fake.Enqueue(queueID, raw)
 	}
 
@@ -262,7 +262,7 @@ func TestSingleConcurrencyHandlesOneMessageAtATime(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"concurrencyMode": "single"})
 	for i := range 5 {
-		raw, _ := json.Marshal(wrap(fmt.Appendf(nil, "%d", i), nil, nil))
+		raw, _ := json.Marshal(wrap(fmt.Appendf(nil, "%d", i), nil))
 		fake.Enqueue("orders", raw)
 	}
 
@@ -299,7 +299,7 @@ func TestSingleConcurrencyHandlesOneMessageAtATime(t *testing.T) {
 func TestLocksAreRenewedUntilSettled(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"lockRenewalInterval": "1s", "lockTTL": "5s"})
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil, nil))
+	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
 	fake.Enqueue("orders", raw)
 
 	handled := make(chan struct{})
@@ -335,7 +335,7 @@ func TestALostLockIsNotRenewedAgain(t *testing.T) {
 	fake := daprmqtest.New()
 	fake.ExtendsLost = true
 	ps := newTestComponent(t, fake, map[string]string{"lockRenewalInterval": "1s", "lockTTL": "5s"})
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil, nil))
+	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
 	fake.Enqueue("orders", raw)
 
 	handled := make(chan struct{})
@@ -352,7 +352,7 @@ func TestALostLockIsNotRenewedAgain(t *testing.T) {
 func TestZeroLockRenewalIntervalNeverRenews(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"lockRenewalInterval": "0s"})
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil, nil))
+	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
 	fake.Enqueue("orders", raw)
 
 	handled := make(chan struct{})
@@ -407,4 +407,82 @@ func TestRenewalExtensionKeepsALockAboutLockTTLAhead(t *testing.T) {
 	assert.Equal(t, 25*time.Second, renewalExtension(now, now.Add(5*time.Second), ttl))
 	// Never less than a second, the server's smallest extension.
 	assert.Equal(t, time.Second, renewalExtension(now, now.Add(30*time.Second), ttl))
+}
+
+func TestPublishSendsMetadataAsApplicationPropertiesWithoutTheReservedKeys(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	err := ps.Publish(t.Context(), &pubsub.PublishRequest{Topic: "orders", Data: []byte(`1`), Metadata: map[string]string{
+		"tenant": "acme", "priority": "0", "deliverAt": "2030-01-02T03:04:05Z", "empty": "",
+	}})
+	require.NoError(t, err)
+
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Equal(t, []map[string]string{{"tenant": "acme"}}, f.Properties)
+		assert.Equal(t, []int{0}, f.Priorities)
+		assert.Equal(t, []string{"2030-01-02T03:04:05Z"}, f.DeliverAts)
+		assert.JSONEq(t, `{"data":1}`, string(f.Queues["orders"][0]))
+	})
+}
+
+func TestPublishWithOnlyReservedMetadataSendsNoApplicationProperties(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	require.NoError(t, ps.Publish(t.Context(), &pubsub.PublishRequest{Topic: "orders", Data: []byte(`1`), Metadata: map[string]string{"priority": "1"}}))
+
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Equal(t, []map[string]string{nil}, f.Properties)
+	})
+}
+
+func TestBulkPublishSendsEachEntrysApplicationProperties(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+
+	_, err := ps.BulkPublish(t.Context(), &pubsub.BulkPublishRequest{Topic: "orders", Entries: []pubsub.BulkMessageEntry{
+		{EntryId: "1", Event: []byte(`1`), Metadata: map[string]string{"tenant": "a"}},
+		{EntryId: "2", Event: []byte(`2`)},
+	}})
+	require.NoError(t, err)
+
+	fake.Snapshot(func(f *daprmqtest.Fake) {
+		assert.Equal(t, []map[string]string{{"tenant": "a"}, nil}, f.Properties)
+	})
+}
+
+func TestUnwrapPrefixesPropertiesAndAlsoGivesTraceContextUnprefixed(t *testing.T) {
+	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
+
+	msg, err := unwrap(raw, "orders", map[string]string{"tenant": "acme", "traceparent": "00-tp", "tracestate": "k=v"})
+	require.NoError(t, err)
+
+	assert.Equal(t, map[string]string{
+		"metadata.tenant":      "acme",
+		"metadata.traceparent": "00-tp",
+		"metadata.tracestate":  "k=v",
+		"traceparent":          "00-tp",
+		"tracestate":           "k=v",
+	}, msg.Metadata)
+}
+
+func TestPollModeDeliversApplicationPropertiesAsPrefixedMetadata(t *testing.T) {
+	fake := daprmqtest.New()
+	ps := newTestComponent(t, fake, nil)
+	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
+	fake.EnqueueWithProperties("orders", raw, map[string]string{"tenant": "acme"})
+
+	received := make(chan map[string]string, 1)
+	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(_ context.Context, msg *pubsub.NewMessage) error {
+		received <- msg.Metadata
+		return nil
+	}))
+
+	select {
+	case md := <-received:
+		assert.Equal(t, map[string]string{"metadata.tenant": "acme", "metadata.DeliveryCount": "1"}, md)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no delivery")
+	}
 }

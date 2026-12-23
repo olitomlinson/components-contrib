@@ -16,16 +16,12 @@ package daprmq
 import (
 	"context"
 	"encoding/json"
-	"strconv"
 	"sync"
 
 	mq "github.com/olitomlinson/dapr-mq/sdks/go"
 
 	"github.com/dapr/components-contrib/pubsub"
 )
-
-// deliveryCountKey carries a message's delivery count to the app, as Service Bus does.
-const deliveryCountKey = "metadata.DeliveryCount"
 
 // queueStream is the part of an SDK Consume stream the component uses, so tests can fake it.
 type queueStream interface {
@@ -37,6 +33,7 @@ type streamDelivery interface {
 	LockID() string
 	Item() json.RawMessage
 	DeliveryCount() int
+	ApplicationProperties() map[string]string
 	Ack() error
 	Nack() error
 	DeadLetter() error
@@ -56,12 +53,13 @@ func (s sdkStream) Close() error { return s.stream.Close() }
 
 type sdkDelivery struct{ d *mq.QueueDelivery }
 
-func (d sdkDelivery) LockID() string        { return d.d.LockID }
-func (d sdkDelivery) Item() json.RawMessage { return d.d.Item }
-func (d sdkDelivery) DeliveryCount() int    { return d.d.DeliveryCount }
-func (d sdkDelivery) Ack() error            { return d.d.Ack() }
-func (d sdkDelivery) Nack() error           { return d.d.Nack() }
-func (d sdkDelivery) DeadLetter() error     { return d.d.DeadLetter() }
+func (d sdkDelivery) LockID() string                           { return d.d.LockID }
+func (d sdkDelivery) Item() json.RawMessage                    { return d.d.Item }
+func (d sdkDelivery) DeliveryCount() int                       { return d.d.DeliveryCount }
+func (d sdkDelivery) ApplicationProperties() map[string]string { return d.d.ApplicationProperties }
+func (d sdkDelivery) Ack() error                               { return d.d.Ack() }
+func (d sdkDelivery) Nack() error                              { return d.d.Nack() }
+func (d sdkDelivery) DeadLetter() error                        { return d.d.DeadLetter() }
 
 // consume receives over a Consume stream until ctx ends, reopening the stream with backoff
 // whenever it breaks. The server keeps up to maxActiveMessages delivered and renews their locks.
@@ -173,7 +171,7 @@ func (d *PubSub) serveStream(ctx context.Context, sub *subscription, topic, queu
 
 // handleStreamDelivery calls the handler and settles the delivery on its stream.
 func (d *PubSub) handleStreamDelivery(ctx context.Context, sub *subscription, topic, queueID string, delivery streamDelivery, handler pubsub.Handler) {
-	msg, err := unwrap(delivery.Item(), topic)
+	msg, err := unwrap(delivery.Item(), topic, delivery.ApplicationProperties())
 	if err != nil {
 		d.logger.Errorf("daprmq: dead-lettering undecodable message from %s: %v", queueID, err)
 		if dlErr := delivery.DeadLetter(); dlErr != nil {
@@ -181,10 +179,7 @@ func (d *PubSub) handleStreamDelivery(ctx context.Context, sub *subscription, to
 		}
 		return
 	}
-	if msg.Metadata == nil {
-		msg.Metadata = map[string]string{}
-	}
-	msg.Metadata[deliveryCountKey] = strconv.Itoa(delivery.DeliveryCount())
+	setDeliveryCount(msg, delivery.DeliveryCount())
 
 	handlerErr := ctx.Err()
 	if handlerErr == nil {

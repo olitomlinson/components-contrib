@@ -32,6 +32,7 @@ type Fake struct {
 	Published   map[string][]json.RawMessage // topic -> published items
 	Priorities  []int                        // priority of every published or enqueued item
 	DeliverAts  []string                     // deliverAt of every published or enqueued item, "" when unset
+	Properties  []map[string]string          // application properties of every published or enqueued item, nil when unset
 	Subscribers map[string]int               // "topic/subscriber" -> subscribe calls
 	Queues      map[string][]json.RawMessage // queue -> items waiting
 	Acked       []string
@@ -41,7 +42,8 @@ type Fake struct {
 	ExtendsLost bool // extend-lock answers LOCK_NOT_FOUND
 	Dequeues    map[string]int
 
-	nextLock int
+	nextLock   int
+	queueProps map[string][]map[string]string // queue -> application properties of each waiting item
 }
 
 type ExtendCall struct {
@@ -55,6 +57,7 @@ func New() *Fake {
 		Subscribers: map[string]int{},
 		Queues:      map[string][]json.RawMessage{},
 		Dequeues:    map[string]int{},
+		queueProps:  map[string][]map[string]string{},
 	}
 }
 
@@ -63,6 +66,15 @@ func (f *Fake) Enqueue(queueID string, item json.RawMessage) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Queues[queueID] = append(f.Queues[queueID], item)
+	f.queueProps[queueID] = append(f.queueProps[queueID], nil)
+}
+
+// EnqueueWithProperties adds an item with application properties to a queue.
+func (f *Fake) EnqueueWithProperties(queueID string, item json.RawMessage, properties map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Queues[queueID] = append(f.Queues[queueID], item)
+	f.queueProps[queueID] = append(f.queueProps[queueID], properties)
 }
 
 // Snapshot calls read with the fake locked.
@@ -96,9 +108,10 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var items struct {
 		Items []struct {
-			Item      json.RawMessage `json:"item"`
-			Priority  int             `json:"priority"`
-			DeliverAt string          `json:"deliverAt"`
+			Item      json.RawMessage   `json:"item"`
+			Priority  int               `json:"priority"`
+			DeliverAt string            `json:"deliverAt"`
+			Props     map[string]string `json:"applicationProperties"`
 		} `json:"items"`
 	}
 
@@ -109,6 +122,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.Published[parts[1]] = append(f.Published[parts[1]], it.Item)
 			f.Priorities = append(f.Priorities, it.Priority)
 			f.DeliverAts = append(f.DeliverAts, it.DeliverAt)
+			f.Properties = append(f.Properties, it.Props)
 		}
 		reply(http.StatusAccepted, map[string]any{"accepted": true, "publishId": "p", "sequence": 1})
 
@@ -125,8 +139,10 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &items)
 		for _, it := range items.Items {
 			f.Queues[parts[1]] = append(f.Queues[parts[1]], it.Item)
+			f.queueProps[parts[1]] = append(f.queueProps[parts[1]], it.Props)
 			f.Priorities = append(f.Priorities, it.Priority)
 			f.DeliverAts = append(f.DeliverAts, it.DeliverAt)
+			f.Properties = append(f.Properties, it.Props)
 		}
 		reply(http.StatusOK, map[string]any{"success": true, "itemsEnqueued": len(items.Items)})
 
@@ -139,11 +155,15 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		item := q[0]
 		f.Queues[parts[1]] = q[1:]
+		var props map[string]string
+		if qp := f.queueProps[parts[1]]; len(qp) > 0 {
+			props, f.queueProps[parts[1]] = qp[0], qp[1:]
+		}
 		f.nextLock++
 		lockID := fmt.Sprintf("lock-%d", f.nextLock)
 		ttl, _ := strconv.Atoi(r.Header.Get("ttl-seconds"))
 		expiresAt := time.Now().Unix() + int64(ttl)
-		reply(http.StatusOK, map[string]any{"items": []map[string]any{{"item": item, "priority": 1, "lockId": lockID, "lockExpiresAt": expiresAt}}})
+		reply(http.StatusOK, map[string]any{"items": []map[string]any{{"item": item, "priority": 1, "lockId": lockID, "lockExpiresAt": expiresAt, "deliveryCount": 1, "applicationProperties": props}}})
 
 	case parts[0] == "queue":
 		var req struct {
