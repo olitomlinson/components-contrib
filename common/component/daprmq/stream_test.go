@@ -15,7 +15,6 @@ package daprmq
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -77,22 +76,21 @@ func (s *fakeStream) isClosed() bool {
 	}
 }
 
-// deliver queues a delivery whose item is the envelope for data.
+// deliver queues a delivery whose payload is the JSON text data.
 func (s *fakeStream) deliver(lockID, data string, deliveryCount int) {
-	item, _ := json.Marshal(wrap([]byte(data), nil))
-	s.deliveries <- &fakeDelivery{lockID: lockID, item: item, deliveryCount: deliveryCount, stream: s}
+	s.deliveries <- &fakeDelivery{lockID: lockID, body: mq.Body{Text: data, ContentType: "application/json"}, deliveryCount: deliveryCount, stream: s}
 }
 
 type fakeDelivery struct {
 	lockID        string
-	item          json.RawMessage
+	body          mq.Body
 	deliveryCount int
 	properties    map[string]string
 	stream        *fakeStream
 }
 
 func (d *fakeDelivery) LockID() string                           { return d.lockID }
-func (d *fakeDelivery) Item() json.RawMessage                    { return d.item }
+func (d *fakeDelivery) Body() mq.Body                            { return d.body }
 func (d *fakeDelivery) DeliveryCount() int                       { return d.deliveryCount }
 func (d *fakeDelivery) ApplicationProperties() map[string]string { return d.properties }
 func (d *fakeDelivery) Ack() error                               { return d.settle("ack") }
@@ -194,7 +192,7 @@ func TestStreamModeAcksHandledMessagesAndNacksFailedOnes(t *testing.T) {
 func TestStreamModeDeadLettersAnUndecodableItem(t *testing.T) {
 	stream := newFakeStream()
 	ps, _ := newStreamComponent(t, nil, stream)
-	stream.deliveries <- &fakeDelivery{lockID: "L1", item: json.RawMessage(`"not an envelope"`), stream: stream}
+	stream.deliveries <- &fakeDelivery{lockID: "L1", body: mq.Body{Text: "not json", ContentType: "application/json"}, properties: ceProps, stream: stream}
 
 	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(context.Context, *pubsub.NewMessage) error {
 		t.Error("handler must not be called")
@@ -373,8 +371,7 @@ func TestSubscribeRejectsInvalidSubscriptionMetadata(t *testing.T) {
 func TestStreamModeDeliversApplicationPropertiesAsPrefixedMetadata(t *testing.T) {
 	stream := newFakeStream()
 	ps, _ := newStreamComponent(t, nil, stream)
-	item, _ := json.Marshal(wrap([]byte(`1`), nil))
-	stream.deliveries <- &fakeDelivery{lockID: "L1", item: item, deliveryCount: 2, properties: map[string]string{"tenant": "acme"}, stream: stream}
+	stream.deliveries <- &fakeDelivery{lockID: "L1", body: mq.Body{Text: `1`, ContentType: "application/json"}, deliveryCount: 2, properties: map[string]string{"tenant": "acme"}, stream: stream}
 
 	received := make(chan map[string]string, 1)
 	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(_ context.Context, msg *pubsub.NewMessage) error {

@@ -16,6 +16,11 @@ limitations under the License.
 // polls that queue with locked dequeues, renewing each lock until the message is settled: a message
 // the handler accepts is acknowledged, one it fails is nacked for redelivery.
 //
+// A published CloudEvent is stored in binary mode where it can be: its data is the item, with
+// datacontenttype as the item's content type, and its other attributes are ce_* application
+// properties; a subscriber gets the CloudEvent rebuilt. Other CloudEvents are stored whole as
+// application/cloudevents+json, and a raw payload as is (see enqueueItem).
+//
 // Publish metadata is stored as the item's DaprMQ application properties, except the reserved keys
 // priority and deliverAt, which set the item's priority and scheduled delivery, and empty values.
 // Keys that differ only in case are rejected by the server. A subscriber receives each property as
@@ -25,7 +30,6 @@ package daprmq
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -283,7 +287,7 @@ func (d *PubSub) handle(ctx context.Context, sub *subscription, topic, queueID s
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 
-	msg, err := unwrap(item.Item, topic, item.ApplicationProperties)
+	msg, err := toMessage(item.Body, topic, item.ApplicationProperties)
 	if err != nil {
 		locks.remove(item.LockID)
 		d.logger.Errorf("daprmq: dead-lettering undecodable message from %s: %v", queueID, err)
@@ -397,53 +401,19 @@ func (d *PubSub) Close() error {
 	return d.client.Close()
 }
 
-// envelope carries a message as a DaprMQ item, which must be JSON: a JSON payload (such as a
-// CloudEvent) is kept as JSON in Data, anything else is base64-encoded in DataBase64. Publish
-// metadata travels as the item's application properties, not in the envelope.
-type envelope struct {
-	Data        json.RawMessage `json:"data,omitempty"`
-	DataBase64  []byte          `json:"dataBase64,omitempty"`
-	ContentType string          `json:"contentType,omitempty"`
-}
-
-func wrap(data []byte, contentType *string) envelope {
-	var e envelope
-	if contentType != nil {
-		e.ContentType = *contentType
-	}
-	if json.Valid(data) {
-		e.Data = data
-	} else {
-		e.DataBase64 = data
-	}
-	return e
-}
-
-// unwrap turns an item back into a message, with its application properties as the message metadata.
-func unwrap(raw json.RawMessage, topic string, properties map[string]string) (*pubsub.NewMessage, error) {
-	var e envelope
-	if err := json.Unmarshal(raw, &e); err != nil {
-		return nil, err
-	}
-	msg := &pubsub.NewMessage{Topic: topic, Data: e.DataBase64, Metadata: deliveryMetadata(properties)}
-	if e.Data != nil {
-		msg.Data = e.Data
-	}
-	if e.ContentType != "" {
-		msg.ContentType = &e.ContentType
-	}
-	return msg, nil
-}
-
 // deliveryMetadata is the metadata a subscriber sees: each property under a metadata. prefix, as
-// Service Bus and RabbitMQ deliver theirs. The trace context is also given under its plain key, where
-// the runtime looks for it on a raw payload. Nil when there are no properties.
+// Service Bus and RabbitMQ deliver theirs, except the ce_* attributes, which are in the CloudEvent.
+// The trace context is also given under its plain key, where the runtime looks for it on a raw
+// payload. Nil when there are no properties left.
 func deliveryMetadata(properties map[string]string) map[string]string {
-	if len(properties) == 0 {
-		return nil
-	}
-	md := make(map[string]string, len(properties)+2)
+	var md map[string]string
 	for k, v := range properties {
+		if hasCEPrefix(k) {
+			continue
+		}
+		if md == nil {
+			md = make(map[string]string, len(properties)+2)
+		}
 		md[metadataPrefix+k] = v
 	}
 	for _, k := range []string{traceparentKey, tracestateKey} {
@@ -476,25 +446,6 @@ func applicationProperties(md map[string]string) map[string]string {
 		properties[k] = v
 	}
 	return properties
-}
-
-func enqueueItem(data []byte, contentType *string, md map[string]string) (mq.EnqueueItem, error) {
-	item := mq.EnqueueItem{Item: wrap(data, contentType), ApplicationProperties: applicationProperties(md)}
-	if p, ok := md[priorityKey]; ok {
-		priority, err := strconv.Atoi(p)
-		if err != nil || priority < 0 {
-			return item, fmt.Errorf("daprmq: invalid %s metadata %q: must be a non-negative integer", priorityKey, p)
-		}
-		item.Priority = &priority
-	}
-	if s, ok := md[deliverAtKey]; ok {
-		deliverAt, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil {
-			return item, fmt.Errorf("daprmq: invalid %s metadata %q: must be an RFC 3339 time", deliverAtKey, s)
-		}
-		item.DeliverAt = deliverAt
-	}
-	return item, nil
 }
 
 func wait(ctx context.Context, d time.Duration) {

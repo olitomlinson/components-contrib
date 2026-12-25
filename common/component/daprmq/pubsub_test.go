@@ -15,7 +15,6 @@ package daprmq
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -32,7 +31,6 @@ import (
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/pubsub"
 	"github.com/dapr/kit/logger"
-	"github.com/dapr/kit/ptr"
 )
 
 // queueEntity maps a topic to the queue of the same name; the component types' own tests cover
@@ -72,48 +70,20 @@ func newTestComponent(t *testing.T, fake *daprmqtest.Fake, extra map[string]stri
 	return ps
 }
 
-func TestEnvelopeRoundTripsJSONAndBinaryPayloads(t *testing.T) {
-	for name, data := range map[string][]byte{
-		"json":   []byte(`{"specversion":"1.0","data":{"a":1}}`),
-		"binary": {0x00, 0xff, 0x10},
-		"text":   []byte("hello"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			item := wrap(data, ptr.Of("application/x-test"))
-			raw, err := json.Marshal(item)
-			require.NoError(t, err)
-
-			msg, err := unwrap(raw, "orders", nil)
-			require.NoError(t, err)
-
-			assert.Equal(t, data, msg.Data)
-			assert.Equal(t, "orders", msg.Topic)
-			assert.Equal(t, "application/x-test", *msg.ContentType)
-			assert.Empty(t, msg.Metadata)
-		})
-	}
-}
-
-func TestEnvelopeKeepsJSONPayloadsAsJSON(t *testing.T) {
-	raw, err := json.Marshal(wrap([]byte(`{"a":1}`), nil))
-	require.NoError(t, err)
-
-	assert.JSONEq(t, `{"data":{"a":1}}`, string(raw))
-}
-
-func TestPublishSendsTheWrappedMessageToTheEntity(t *testing.T) {
+func TestPublishSendsTheItemToTheEntity(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, nil)
 
 	err := ps.Publish(t.Context(), &pubsub.PublishRequest{
-		Topic: "orders", Data: []byte(`{"id":1}`), ContentType: ptr.Of("application/json"),
+		Topic: "orders", Data: cloudEvent("application/json", `"data":{"id":1}`), ContentType: ceContentType,
 		Metadata: map[string]string{"priority": "0"},
 	})
 	require.NoError(t, err)
 
 	fake.Snapshot(func(f *daprmqtest.Fake) {
 		require.Len(t, f.Queues["orders"], 1)
-		assert.JSONEq(t, `{"data":{"id":1},"contentType":"application/json"}`, string(f.Queues["orders"][0]))
+		assert.Equal(t, daprmqtest.Item{Payload: `{"id":1}`, ContentType: "application/json"}, f.Queues["orders"][0])
+		assert.Equal(t, ceProps, f.Properties[0])
 		assert.Equal(t, []int{0}, f.Priorities)
 	})
 }
@@ -219,8 +189,7 @@ func TestSubscribeAcksHandledMessagesAndNacksFailedOnes(t *testing.T) {
 	ps := newTestComponent(t, fake, nil)
 	queueID := "orders"
 	for _, data := range []string{`"ok"`, `"fail"`} {
-		raw, _ := json.Marshal(wrap([]byte(data), nil))
-		fake.Enqueue(queueID, raw)
+		fake.Enqueue(queueID, jsonItem(data))
 	}
 
 	received := make(chan string, 2)
@@ -245,7 +214,7 @@ func TestSubscribeAcksHandledMessagesAndNacksFailedOnes(t *testing.T) {
 func TestSubscribeDeadLettersAnUndecodableItem(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, nil)
-	fake.Enqueue("orders", json.RawMessage(`"not an envelope"`))
+	fake.EnqueueWithProperties("orders", daprmqtest.Item{Payload: "not json", ContentType: "application/json"}, ceProps)
 
 	err := ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(context.Context, *pubsub.NewMessage) error {
 		t.Error("handler must not be called")
@@ -262,8 +231,7 @@ func TestSingleConcurrencyHandlesOneMessageAtATime(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"concurrencyMode": "single"})
 	for i := range 5 {
-		raw, _ := json.Marshal(wrap(fmt.Appendf(nil, "%d", i), nil))
-		fake.Enqueue("orders", raw)
+		fake.Enqueue("orders", jsonItem(fmt.Sprint(i)))
 	}
 
 	var mu sync.Mutex
@@ -299,8 +267,7 @@ func TestSingleConcurrencyHandlesOneMessageAtATime(t *testing.T) {
 func TestLocksAreRenewedUntilSettled(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"lockRenewalInterval": "1s", "lockTTL": "5s"})
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
-	fake.Enqueue("orders", raw)
+	fake.Enqueue("orders", jsonItem(`1`))
 
 	handled := make(chan struct{})
 	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(context.Context, *pubsub.NewMessage) error {
@@ -335,8 +302,7 @@ func TestALostLockIsNotRenewedAgain(t *testing.T) {
 	fake := daprmqtest.New()
 	fake.ExtendsLost = true
 	ps := newTestComponent(t, fake, map[string]string{"lockRenewalInterval": "1s", "lockTTL": "5s"})
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
-	fake.Enqueue("orders", raw)
+	fake.Enqueue("orders", jsonItem(`1`))
 
 	handled := make(chan struct{})
 	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(context.Context, *pubsub.NewMessage) error {
@@ -352,8 +318,7 @@ func TestALostLockIsNotRenewedAgain(t *testing.T) {
 func TestZeroLockRenewalIntervalNeverRenews(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"lockRenewalInterval": "0s"})
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
-	fake.Enqueue("orders", raw)
+	fake.Enqueue("orders", jsonItem(`1`))
 
 	handled := make(chan struct{})
 	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(context.Context, *pubsub.NewMessage) error {
@@ -422,7 +387,7 @@ func TestPublishSendsMetadataAsApplicationPropertiesWithoutTheReservedKeys(t *te
 		assert.Equal(t, []map[string]string{{"tenant": "acme"}}, f.Properties)
 		assert.Equal(t, []int{0}, f.Priorities)
 		assert.Equal(t, []string{"2030-01-02T03:04:05Z"}, f.DeliverAts)
-		assert.JSONEq(t, `{"data":1}`, string(f.Queues["orders"][0]))
+		assert.Equal(t, daprmqtest.Item{Payload: `1`, ContentType: "application/json"}, f.Queues["orders"][0])
 	})
 }
 
@@ -452,10 +417,8 @@ func TestBulkPublishSendsEachEntrysApplicationProperties(t *testing.T) {
 	})
 }
 
-func TestUnwrapPrefixesPropertiesAndAlsoGivesTraceContextUnprefixed(t *testing.T) {
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
-
-	msg, err := unwrap(raw, "orders", map[string]string{"tenant": "acme", "traceparent": "00-tp", "tracestate": "k=v"})
+func TestDeliveryPrefixesPropertiesAndAlsoGivesTraceContextUnprefixed(t *testing.T) {
+	msg, err := toMessage(mq.Body{Text: `1`, ContentType: "application/json"}, "orders", map[string]string{"tenant": "acme", "traceparent": "00-tp", "tracestate": "k=v"})
 	require.NoError(t, err)
 
 	assert.Equal(t, map[string]string{
@@ -470,8 +433,7 @@ func TestUnwrapPrefixesPropertiesAndAlsoGivesTraceContextUnprefixed(t *testing.T
 func TestPollModeDeliversApplicationPropertiesAsPrefixedMetadata(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, nil)
-	raw, _ := json.Marshal(wrap([]byte(`1`), nil))
-	fake.EnqueueWithProperties("orders", raw, map[string]string{"tenant": "acme"})
+	fake.EnqueueWithProperties("orders", jsonItem(`1`), map[string]string{"tenant": "acme"})
 
 	received := make(chan map[string]string, 1)
 	require.NoError(t, ps.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "orders"}, func(_ context.Context, msg *pubsub.NewMessage) error {
@@ -485,4 +447,8 @@ func TestPollModeDeliversApplicationPropertiesAsPrefixedMetadata(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no delivery")
 	}
+}
+
+func jsonItem(payload string) daprmqtest.Item {
+	return daprmqtest.Item{Payload: payload, ContentType: "application/json"}
 }

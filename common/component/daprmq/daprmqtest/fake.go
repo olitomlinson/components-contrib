@@ -25,16 +25,26 @@ import (
 	"time"
 )
 
+// Item is a typed item as the REST API carries it: Payload (text) or PayloadBase64, with a content
+// type. A waiting item can instead carry a claim token for an offloaded payload.
+type Item struct {
+	Payload          string `json:"payload,omitempty"`
+	PayloadBase64    string `json:"payloadBase64,omitempty"`
+	ContentType      string `json:"contentType,omitempty"`
+	ObjectClaimToken string `json:"objectClaimToken,omitempty"`
+	PayloadSize      int64  `json:"payloadSize,omitempty"`
+}
+
 // Fake answers the DaprMQ topic and queue routes the components use. Lock its fields with Snapshot.
 type Fake struct {
 	mu sync.Mutex
 
-	Published   map[string][]json.RawMessage // topic -> published items
-	Priorities  []int                        // priority of every published or enqueued item
-	DeliverAts  []string                     // deliverAt of every published or enqueued item, "" when unset
-	Properties  []map[string]string          // application properties of every published or enqueued item, nil when unset
-	Subscribers map[string]int               // "topic/subscriber" -> subscribe calls
-	Queues      map[string][]json.RawMessage // queue -> items waiting
+	Published   map[string][]Item   // topic -> published items
+	Priorities  []int               // priority of every published or enqueued item
+	DeliverAts  []string            // deliverAt of every published or enqueued item, "" when unset
+	Properties  []map[string]string // application properties of every published or enqueued item, nil when unset
+	Subscribers map[string]int      // "topic/subscriber" -> subscribe calls
+	Queues      map[string][]Item   // queue -> items waiting
 	Acked       []string
 	Nacked      []string
 	DeadLetters []string
@@ -53,16 +63,16 @@ type ExtendCall struct {
 
 func New() *Fake {
 	return &Fake{
-		Published:   map[string][]json.RawMessage{},
+		Published:   map[string][]Item{},
 		Subscribers: map[string]int{},
-		Queues:      map[string][]json.RawMessage{},
+		Queues:      map[string][]Item{},
 		Dequeues:    map[string]int{},
 		queueProps:  map[string][]map[string]string{},
 	}
 }
 
 // Enqueue adds an item to the back of a queue.
-func (f *Fake) Enqueue(queueID string, item json.RawMessage) {
+func (f *Fake) Enqueue(queueID string, item Item) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Queues[queueID] = append(f.Queues[queueID], item)
@@ -70,7 +80,7 @@ func (f *Fake) Enqueue(queueID string, item json.RawMessage) {
 }
 
 // EnqueueWithProperties adds an item with application properties to a queue.
-func (f *Fake) EnqueueWithProperties(queueID string, item json.RawMessage, properties map[string]string) {
+func (f *Fake) EnqueueWithProperties(queueID string, item Item, properties map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Queues[queueID] = append(f.Queues[queueID], item)
@@ -108,7 +118,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var items struct {
 		Items []struct {
-			Item      json.RawMessage   `json:"item"`
+			Item
 			Priority  int               `json:"priority"`
 			DeliverAt string            `json:"deliverAt"`
 			Props     map[string]string `json:"applicationProperties"`
@@ -163,7 +173,11 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lockID := fmt.Sprintf("lock-%d", f.nextLock)
 		ttl, _ := strconv.Atoi(r.Header.Get("ttl-seconds"))
 		expiresAt := time.Now().Unix() + int64(ttl)
-		reply(http.StatusOK, map[string]any{"items": []map[string]any{{"item": item, "priority": 1, "lockId": lockID, "lockExpiresAt": expiresAt, "deliveryCount": 1, "applicationProperties": props}}})
+		reply(http.StatusOK, map[string]any{"items": []map[string]any{{
+			"payload": item.Payload, "payloadBase64": nilIfEmpty(item.PayloadBase64), "contentType": item.ContentType,
+			"objectClaimToken": item.ObjectClaimToken, "payloadSize": item.PayloadSize,
+			"priority": 1, "lockId": lockID, "lockExpiresAt": expiresAt, "deliveryCount": 1, "applicationProperties": props,
+		}}})
 
 	case parts[0] == "queue":
 		var req struct {
@@ -194,4 +208,11 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }

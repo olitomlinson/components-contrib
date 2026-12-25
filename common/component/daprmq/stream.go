@@ -15,7 +15,6 @@ package daprmq
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 
 	mq "github.com/olitomlinson/dapr-mq/sdks/go"
@@ -31,7 +30,7 @@ type queueStream interface {
 
 type streamDelivery interface {
 	LockID() string
-	Item() json.RawMessage
+	Body() mq.Body
 	DeliveryCount() int
 	ApplicationProperties() map[string]string
 	Ack() error
@@ -54,7 +53,7 @@ func (s sdkStream) Close() error { return s.stream.Close() }
 type sdkDelivery struct{ d *mq.QueueDelivery }
 
 func (d sdkDelivery) LockID() string                           { return d.d.LockID }
-func (d sdkDelivery) Item() json.RawMessage                    { return d.d.Item }
+func (d sdkDelivery) Body() mq.Body                            { return d.d.Body }
 func (d sdkDelivery) DeliveryCount() int                       { return d.d.DeliveryCount }
 func (d sdkDelivery) ApplicationProperties() map[string]string { return d.d.ApplicationProperties }
 func (d sdkDelivery) Ack() error                               { return d.d.Ack() }
@@ -171,7 +170,7 @@ func (d *PubSub) serveStream(ctx context.Context, sub *subscription, topic, queu
 
 // handleStreamDelivery calls the handler and settles the delivery on its stream.
 func (d *PubSub) handleStreamDelivery(ctx context.Context, sub *subscription, topic, queueID string, delivery streamDelivery, handler pubsub.Handler) {
-	msg, err := unwrap(delivery.Item(), topic, delivery.ApplicationProperties())
+	msg, err := toMessage(delivery.Body(), topic, delivery.ApplicationProperties())
 	if err != nil {
 		d.logger.Errorf("daprmq: dead-lettering undecodable message from %s: %v", queueID, err)
 		if dlErr := delivery.DeadLetter(); dlErr != nil {

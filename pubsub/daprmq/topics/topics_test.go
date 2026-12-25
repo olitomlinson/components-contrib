@@ -15,7 +15,6 @@ package topics
 
 import (
 	"context"
-	"encoding/json"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -72,7 +71,7 @@ func TestPublishGoesToTheTopic(t *testing.T) {
 func TestSubscribeRegistersTheConsumerIDAndConsumesItsQueue(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake)
-	fake.Enqueue("orders-sub-app", json.RawMessage(`{"data":1}`))
+	fake.Enqueue("orders-sub-app", daprmqtest.Item{Payload: `1`, ContentType: "application/json"})
 
 	receiveOne(t, ps)
 
@@ -83,7 +82,7 @@ func TestSubscribeToAnExistingSubscriptionConsumesItsQueue(t *testing.T) {
 	fake := daprmqtest.New()
 	fake.Subscribers["orders/app"] = 1
 	ps := newTestComponent(t, fake)
-	fake.Enqueue("orders-sub-app", json.RawMessage(`{"data":1}`))
+	fake.Enqueue("orders-sub-app", daprmqtest.Item{Payload: `1`, ContentType: "application/json"})
 
 	receiveOne(t, ps)
 }
