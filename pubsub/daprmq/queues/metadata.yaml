@@ -109,3 +109,12 @@ metadata:
     type: number
     default: '10'
     example: '5'
+  - name: maxBufferedPayloadBytes
+    description: |
+      The largest offloaded payload read into a message. A payload over the server's inline
+      delivery limit arrives as a claim token, and the component fetches it; one declared larger
+      than this is dead-lettered. Keep it under the sidecar's max-body-size (4 MB by default).
+      Set in a subscription's metadata to override it for that subscription.
+    type: number
+    default: '3145728'
+    example: '8388608'

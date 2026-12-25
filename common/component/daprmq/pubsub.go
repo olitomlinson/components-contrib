@@ -287,16 +287,25 @@ func (d *PubSub) handle(ctx context.Context, sub *subscription, topic, queueID s
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 
-	msg, err := toMessage(item.Body, topic, item.ApplicationProperties)
-	if err != nil {
+	msg, prepared := d.prepare(ctx, sub, topic, queueID, item.LockID, item.Body, item.ApplicationProperties, item.OpenPayload)
+	switch prepared {
+	case deadLetter:
 		locks.remove(item.LockID)
-		d.logger.Errorf("daprmq: dead-lettering undecodable message from %s: %v", queueID, err)
-		if dlErr := d.client.DeadLetter(settleCtx, queueID, item.LockID, nil); dlErr != nil {
-			d.logger.Warnf("daprmq: dead-letter %s failed: %v", item.LockID, dlErr)
+		if err := d.client.DeadLetter(settleCtx, queueID, item.LockID, nil); err != nil {
+			d.logger.Warnf("daprmq: dead-letter %s failed: %v", item.LockID, err)
+		}
+		return
+	case nack:
+		locks.remove(item.LockID)
+		sub.paceRetry(ctx)
+		if _, err := d.client.Nack(settleCtx, queueID, item.LockID, nil); err != nil {
+			d.logger.Warnf("daprmq: settling %s failed: %v", item.LockID, err)
 		}
 		return
 	}
 	setDeliveryCount(msg, item.DeliveryCount)
+
+	var err error
 
 	handlerErr := ctx.Err()
 	if handlerErr == nil {

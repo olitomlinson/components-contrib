@@ -87,10 +87,18 @@ type fakeDelivery struct {
 	deliveryCount int
 	properties    map[string]string
 	stream        *fakeStream
+	// open fetches an offloaded payload, standing in for the claim token's GET /object.
+	open func(ctx context.Context) (*mq.PayloadStream, error)
 }
 
-func (d *fakeDelivery) LockID() string                           { return d.lockID }
-func (d *fakeDelivery) Body() mq.Body                            { return d.body }
+func (d *fakeDelivery) LockID() string { return d.lockID }
+func (d *fakeDelivery) Body() mq.Body  { return d.body }
+func (d *fakeDelivery) OpenPayload(ctx context.Context) (*mq.PayloadStream, error) {
+	if d.open == nil {
+		return nil, errors.New("no payload to open")
+	}
+	return d.open(ctx)
+}
 func (d *fakeDelivery) DeliveryCount() int                       { return d.deliveryCount }
 func (d *fakeDelivery) ApplicationProperties() map[string]string { return d.properties }
 func (d *fakeDelivery) Ack() error                               { return d.settle("ack") }

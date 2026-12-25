@@ -33,6 +33,7 @@ type Item struct {
 	ContentType      string `json:"contentType,omitempty"`
 	ObjectClaimToken string `json:"objectClaimToken,omitempty"`
 	PayloadSize      int64  `json:"payloadSize,omitempty"`
+	PayloadIsText    bool   `json:"payloadIsText,omitempty"`
 }
 
 // Fake answers the DaprMQ topic and queue routes the components use. Lock its fields with Snapshot.
@@ -52,8 +53,17 @@ type Fake struct {
 	ExtendsLost bool // extend-lock answers LOCK_NOT_FOUND
 	Dequeues    map[string]int
 
+	Objects     map[string]Object // claim token -> offloaded payload, served at GET /object/{token}
+	ObjectReads int
+
 	nextLock   int
 	queueProps map[string][]map[string]string // queue -> application properties of each waiting item
+}
+
+// Object is an offloaded payload behind a claim token.
+type Object struct {
+	Content     []byte
+	ContentType string
 }
 
 type ExtendCall struct {
@@ -67,6 +77,7 @@ func New() *Fake {
 		Subscribers: map[string]int{},
 		Queues:      map[string][]Item{},
 		Dequeues:    map[string]int{},
+		Objects:     map[string]Object{},
 		queueProps:  map[string][]map[string]string{},
 	}
 }
@@ -126,6 +137,16 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case parts[0] == "object" && len(parts) == 2:
+		f.ObjectReads++
+		obj, ok := f.Objects[parts[1]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", obj.ContentType)
+		_, _ = w.Write(obj.Content)
+
 	case parts[0] == "topic" && parts[2] == "publish":
 		_ = json.Unmarshal(body, &items)
 		for _, it := range items.Items {
@@ -175,7 +196,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		expiresAt := time.Now().Unix() + int64(ttl)
 		reply(http.StatusOK, map[string]any{"items": []map[string]any{{
 			"payload": item.Payload, "payloadBase64": nilIfEmpty(item.PayloadBase64), "contentType": item.ContentType,
-			"objectClaimToken": item.ObjectClaimToken, "payloadSize": item.PayloadSize,
+			"objectClaimToken": item.ObjectClaimToken, "payloadSize": item.PayloadSize, "payloadIsText": item.PayloadIsText,
 			"priority": 1, "lockId": lockID, "lockExpiresAt": expiresAt, "deliveryCount": 1, "applicationProperties": props,
 		}}})
 

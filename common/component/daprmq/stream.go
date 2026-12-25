@@ -31,6 +31,7 @@ type queueStream interface {
 type streamDelivery interface {
 	LockID() string
 	Body() mq.Body
+	OpenPayload(ctx context.Context) (*mq.PayloadStream, error)
 	DeliveryCount() int
 	ApplicationProperties() map[string]string
 	Ack() error
@@ -52,8 +53,11 @@ func (s sdkStream) Close() error { return s.stream.Close() }
 
 type sdkDelivery struct{ d *mq.QueueDelivery }
 
-func (d sdkDelivery) LockID() string                           { return d.d.LockID }
-func (d sdkDelivery) Body() mq.Body                            { return d.d.Body }
+func (d sdkDelivery) LockID() string { return d.d.LockID }
+func (d sdkDelivery) Body() mq.Body  { return d.d.Body }
+func (d sdkDelivery) OpenPayload(ctx context.Context) (*mq.PayloadStream, error) {
+	return d.d.OpenPayload(ctx)
+}
 func (d sdkDelivery) DeliveryCount() int                       { return d.d.DeliveryCount }
 func (d sdkDelivery) ApplicationProperties() map[string]string { return d.d.ApplicationProperties }
 func (d sdkDelivery) Ack() error                               { return d.d.Ack() }
@@ -170,15 +174,23 @@ func (d *PubSub) serveStream(ctx context.Context, sub *subscription, topic, queu
 
 // handleStreamDelivery calls the handler and settles the delivery on its stream.
 func (d *PubSub) handleStreamDelivery(ctx context.Context, sub *subscription, topic, queueID string, delivery streamDelivery, handler pubsub.Handler) {
-	msg, err := toMessage(delivery.Body(), topic, delivery.ApplicationProperties())
-	if err != nil {
-		d.logger.Errorf("daprmq: dead-lettering undecodable message from %s: %v", queueID, err)
-		if dlErr := delivery.DeadLetter(); dlErr != nil {
-			d.logger.Warnf("daprmq: dead-letter %s failed: %v", delivery.LockID(), dlErr)
+	msg, prepared := d.prepare(ctx, sub, topic, queueID, delivery.LockID(), delivery.Body(), delivery.ApplicationProperties(), delivery.OpenPayload)
+	switch prepared {
+	case deadLetter:
+		if err := delivery.DeadLetter(); err != nil {
+			d.logger.Warnf("daprmq: dead-letter %s failed: %v", delivery.LockID(), err)
+		}
+		return
+	case nack:
+		sub.paceRetry(ctx)
+		if err := delivery.Nack(); err != nil {
+			d.logger.Warnf("daprmq: settling %s failed: %v", delivery.LockID(), err)
 		}
 		return
 	}
 	setDeliveryCount(msg, delivery.DeliveryCount())
+
+	var err error
 
 	handlerErr := ctx.Err()
 	if handlerErr == nil {

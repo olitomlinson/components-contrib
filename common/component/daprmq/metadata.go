@@ -65,6 +65,9 @@ type SubscriptionOptions struct {
 	MaxConcurrentHandlers int `mapstructure:"maxConcurrentHandlers"`
 	// The most failed messages returned for redelivery per second; 0 is unlimited.
 	MaxRetriableErrorsPerSec int `mapstructure:"maxRetriableErrorsPerSec"`
+	// The largest offloaded payload read into a message; a larger one is dead-lettered. Keep it under
+	// the sidecar's max-body-size.
+	MaxBufferedPayloadBytes int64 `mapstructure:"maxBufferedPayloadBytes"`
 }
 
 // ParseMetadata parses and validates the metadata; requireConsumerID makes consumerID required.
@@ -79,6 +82,7 @@ func ParseMetadata(props map[string]string, requireConsumerID bool) (Metadata, e
 		AllowCompetingConsumers:  true,
 		ConcurrencyMode:          pubsub.Parallel,
 		MaxRetriableErrorsPerSec: 10,
+		MaxBufferedPayloadBytes:  3 * 1024 * 1024,
 	}}
 	if err := kitmd.DecodeMetadata(props, &md); err != nil {
 		return md, err
@@ -131,6 +135,8 @@ func (o *SubscriptionOptions) parse(props map[string]string) error {
 		return errors.New("pollInterval must be greater than 0")
 	case o.MaxConcurrentHandlers < 0:
 		return errors.New("maxConcurrentHandlers must be 0 (unlimited) or more")
+	case o.MaxBufferedPayloadBytes < 1:
+		return errors.New("maxBufferedPayloadBytes must be at least 1")
 	}
 	return nil
 }
