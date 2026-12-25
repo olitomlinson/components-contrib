@@ -46,6 +46,7 @@ require (
 	go.uber.org/multierr v1.11.0
 	go.uber.org/ratelimit v0.3.0
 	google.golang.org/grpc v1.85.0
+	google.golang.org/protobuf v1.36.12
 	k8s.io/utils v0.0.0-20250502105355-0f33e8f1c979
 	modernc.org/sqlite v1.55.0
 	sigs.k8s.io/yaml v1.4.0
@@ -289,6 +290,7 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/natefinch/lumberjack v2.0.0+incompatible // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
+	github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.9 // indirect
 	github.com/open-policy-agent/opa v1.4.2 // indirect
 	github.com/opentracing/opentracing-go v1.2.0 // indirect
 	github.com/openzipkin/zipkin-go v0.4.3 // indirect
@@ -382,7 +384,6 @@ require (
 	google.golang.org/genproto v0.0.0-20260319201613-d00831a3d3e7 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/evanphx/json-patch.v4 v4.12.0 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
@@ -410,3 +411,6 @@ replace github.com/dapr/components-contrib => ../../
 // kitex's bthrift apache adapter only compiles against thrift v0.13.0
 // (newer versions added context.Context to TProtocol methods).
 replace github.com/apache/thrift => github.com/apache/thrift v0.13.0
+
+// Temporary: the typed-items DaprMQ Go SDK, until it is tagged.
+replace github.com/olitomlinson/dapr-mq/sdks/go => ../../../dapr-mq/sdks/go
