@@ -525,3 +525,5 @@ replace github.com/apache/thrift => github.com/apache/thrift v0.13.0
 // Don't commit with this uncommented!
 //
 // replace github.com/dapr/kit => ../kit
+
+replace github.com/olitomlinson/dapr-mq/sdks/go => ../dapr-mq/sdks/go
