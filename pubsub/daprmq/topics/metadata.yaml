@@ -114,6 +114,9 @@ metadata:
       up to "maxBufferedPayloadBytes". "claimToken" doesn't read it: a CloudEvent arrives without its
       data, and a "rawPayload" subscription's message without Data, with the metadata
       "metadata.daprmq.claimToken", "metadata.daprmq.payloadSize" and "metadata.daprmq.contentType".
+      A CloudEvent also carries them as the extension attributes "daprmqclaimtoken",
+      "daprmqpayloadsize" and "daprmqcontenttype", for a streaming subscription, which gets no
+      metadata. A "rawPayload" streaming subscription has no way to get the claim: use "buffer".
       The app fetches the payload with the claim token (GET /object/{token}) before its handler
       returns. A structured-mode CloudEvent is buffered in either mode.
       Set in a subscription's metadata to override it for that subscription.
@@ -127,8 +130,11 @@ metadata:
     description: |
       The largest offloaded payload read into a message. A payload over the server's inline
       delivery limit arrives as a claim token, and the component fetches it; one declared larger
-      than this is dead-lettered. Keep it under the sidecar's max-body-size (4 MB by default).
+      than this is dead-lettered. Payloads up to the inline delivery limit (4 MiB) arrive inline
+      whatever this is, so a value at or below it buffers nothing. Each message being handled holds
+      its payload in memory, up to "maxActiveMessages" of them. The sidecar's max-body-size doesn't
+      limit what it delivers to the app, only what the app sends it.
       Set in a subscription's metadata to override it for that subscription.
     type: number
-    default: '3145728'
-    example: '8388608'
+    default: '16777216'
+    example: '67108864'

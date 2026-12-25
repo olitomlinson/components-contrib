@@ -48,7 +48,7 @@ func TestParseMetadataDefaults(t *testing.T) {
 	assert.Equal(t, ReceiveModeStream, md.ReceiveMode)
 	assert.Equal(t, 100, md.MaxActiveMessages)
 	assert.Equal(t, 10, md.MaxRetriableErrorsPerSec)
-	assert.Equal(t, int64(3*1024*1024), md.MaxBufferedPayloadBytes)
+	assert.Equal(t, int64(16*1024*1024), md.MaxBufferedPayloadBytes)
 	assert.Equal(t, PayloadModeBuffer, md.PayloadMode)
 }
 

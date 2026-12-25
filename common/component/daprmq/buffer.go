@@ -106,9 +106,18 @@ const (
 	contentTypeKey = metadataPrefix + "daprmq.contentType"
 )
 
+// CloudEvent extension attributes that carry the same claim in the event, for a subscriber that gets
+// no metadata: daprd hands a streaming subscription only the event.
+const (
+	claimTokenAttr  = "daprmqclaimtoken"
+	payloadSizeAttr = "daprmqpayloadsize"
+	contentTypeAttr = "daprmqcontenttype"
+)
+
 // claimMessage is the message for an offloaded payload the app fetches itself: a binary-mode item's
 // CloudEvent without its data, or, on a rawPayload subscription, a message with no Data. Anything
 // else is dead-lettered: on a CloudEvent subscription the runtime would fail to parse empty Data.
+// The claim is in the metadata, and in a CloudEvent's extension attributes too.
 func (d *PubSub) claimMessage(sub *subscription, topic, queueID, lockID string, body mq.Body, properties map[string]string) (*pubsub.NewMessage, outcome) {
 	_, binaryMode := properties[ceSpecVersion]
 	if !binaryMode && !sub.rawPayload {
@@ -119,7 +128,9 @@ func (d *PubSub) claimMessage(sub *subscription, topic, queueID, lockID string, 
 	msg := &pubsub.NewMessage{Topic: topic, Metadata: deliveryMetadata(properties)}
 	contentType := body.ContentType
 	if binaryMode {
-		event, err := json.Marshal(ceAttributes(body.ContentType, properties))
+		attrs := ceAttributes(body.ContentType, properties)
+		attrs[claimTokenAttr], attrs[payloadSizeAttr], attrs[contentTypeAttr] = body.ObjectClaimToken, body.PayloadSize, body.ContentType
+		event, err := json.Marshal(attrs)
 		if err != nil {
 			d.logger.Errorf("daprmq: dead-lettering message %s from %s: %v", lockID, queueID, err)
 			return nil, deadLetter

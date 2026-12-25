@@ -44,7 +44,9 @@ func TestClaimTokenModeDeliversABinaryModeEventWithoutItsDataAndWithTheClaim(t *
 
 	msg := <-subscribeOne(t, ps, nil)
 
-	assert.JSONEq(t, `{`+ceAttrs+`,"datacontenttype":"application/json"}`, string(msg.Data))
+	// The claim is in the event as extension attributes too, for a streaming subscriber, which gets no metadata.
+	assert.JSONEq(t, `{`+ceAttrs+`,"datacontenttype":"application/json",
+		"daprmqclaimtoken":"tok-L1","daprmqpayloadsize":14,"daprmqcontenttype":"application/json"}`, string(msg.Data))
 	assert.Equal(t, "application/cloudevents+json", *msg.ContentType)
 	assert.Equal(t, map[string]string{
 		"metadata.tenant":             "acme",
@@ -55,6 +57,19 @@ func TestClaimTokenModeDeliversABinaryModeEventWithoutItsDataAndWithTheClaim(t *
 	}, msg.Metadata)
 	assert.Equal(t, "ack:L1", nextSettled(t, stream))
 	assert.Zero(t, opens.Load(), "the payload is not fetched")
+}
+
+func TestClaimTokenModeClaimAttributesCannotBeSetByThePublisher(t *testing.T) {
+	stream := newFakeStream()
+	ps, _ := newStreamComponent(t, claimTokenMode, stream)
+	delivery, _ := claimed(stream, "L1", []byte(`{"orderId":42}`), true, "application/json",
+		withProps(map[string]string{"ce_daprmqclaimtoken": "forged", "ce_daprmqpayloadsize": "1"}))
+	stream.deliveries <- delivery
+
+	msg := <-subscribeOne(t, ps, nil)
+
+	assert.Contains(t, string(msg.Data), `"daprmqclaimtoken":"tok-L1"`)
+	assert.Contains(t, string(msg.Data), `"daprmqpayloadsize":14`)
 }
 
 func TestClaimTokenModeBuffersAStructuredModeEvent(t *testing.T) {

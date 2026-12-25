@@ -75,8 +75,9 @@ type SubscriptionOptions struct {
 	MaxRetriableErrorsPerSec int `mapstructure:"maxRetriableErrorsPerSec"`
 	// How a payload too large to deliver inline reaches the app: "buffer" or "claimToken".
 	PayloadMode string `mapstructure:"payloadMode"`
-	// The largest offloaded payload read into a message; a larger one is dead-lettered. Keep it under
-	// the sidecar's max-body-size.
+	// The largest offloaded payload read into a message; a larger one is dead-lettered. Only payloads
+	// over the server's inline delivery limit (4 MiB) are offloaded, so it has no effect at or below
+	// that. Each message being handled holds its payload in memory, up to maxActiveMessages of them.
 	MaxBufferedPayloadBytes int64 `mapstructure:"maxBufferedPayloadBytes"`
 }
 
@@ -92,7 +93,7 @@ func ParseMetadata(props map[string]string, requireConsumerID bool) (Metadata, e
 		AllowCompetingConsumers:  true,
 		ConcurrencyMode:          pubsub.Parallel,
 		MaxRetriableErrorsPerSec: 10,
-		MaxBufferedPayloadBytes:  3 * 1024 * 1024,
+		MaxBufferedPayloadBytes:  16 * 1024 * 1024,
 		PayloadMode:              PayloadModeBuffer,
 	}}
 	if err := kitmd.DecodeMetadata(props, &md); err != nil {
