@@ -49,6 +49,7 @@ func TestParseMetadataDefaults(t *testing.T) {
 	assert.Equal(t, 100, md.MaxActiveMessages)
 	assert.Equal(t, 10, md.MaxRetriableErrorsPerSec)
 	assert.Equal(t, int64(3*1024*1024), md.MaxBufferedPayloadBytes)
+	assert.Equal(t, PayloadModeBuffer, md.PayloadMode)
 }
 
 func TestParseMetadataOverrides(t *testing.T) {
@@ -108,6 +109,7 @@ func TestParseMetadataRejectsInvalidValues(t *testing.T) {
 		"lockRenewalInterval negative":          func(p map[string]string) { p["lockRenewalInterval"] = "-1s" },
 		"lockRenewalInterval not under lockTTL": func(p map[string]string) { p["lockRenewalInterval"] = "30s" },
 		"maxBufferedPayloadBytes 0":             func(p map[string]string) { p["maxBufferedPayloadBytes"] = "0" },
+		"unknown payloadMode":                   func(p map[string]string) { p["payloadMode"] = "stream" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -151,6 +153,7 @@ func TestParseSubscriptionOverridesTheComponentDefaults(t *testing.T) {
 		"receiveMode":              "poll",
 		"maxRetriableErrorsPerSec": "0",
 		"maxBufferedPayloadBytes":  "1024",
+		"payloadMode":              "claimToken",
 		"httpEndpoint":             "http://elsewhere", // component-only: ignored
 		"rawPayload":               "true",             // not ours: ignored
 	})
@@ -161,6 +164,7 @@ func TestParseSubscriptionOverridesTheComponentDefaults(t *testing.T) {
 	assert.Equal(t, ReceiveModePoll, opts.ReceiveMode)
 	assert.Equal(t, 0, opts.MaxRetriableErrorsPerSec)
 	assert.Equal(t, int64(1024), opts.MaxBufferedPayloadBytes)
+	assert.Equal(t, PayloadModeClaimToken, opts.PayloadMode)
 	// Not overridden: inherited.
 	assert.Equal(t, pubsub.Single, opts.ConcurrencyMode)
 	assert.Equal(t, 2*time.Minute, opts.LockTTL)

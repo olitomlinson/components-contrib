@@ -15,9 +15,11 @@ package daprmq
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	mq "github.com/olitomlinson/dapr-mq/sdks/go"
 
@@ -44,6 +46,10 @@ const (
 // declared over the limit, or a message that can't be built, is dead-lettered; a fetch that fails or
 // overruns the limit is nacked, as a handler failure would be.
 func (d *PubSub) prepare(ctx context.Context, sub *subscription, topic, queueID, lockID string, body mq.Body, properties map[string]string, open payloadOpener) (*pubsub.NewMessage, outcome) {
+	// A structured-mode event is buffered in either mode: the runtime needs the whole CloudEvent.
+	if body.ObjectClaimToken != "" && sub.PayloadMode == PayloadModeClaimToken && !isCloudEventType(body.ContentType) {
+		return d.claimMessage(sub, topic, queueID, lockID, body, properties)
+	}
 	body, err := buffered(ctx, sub.MaxBufferedPayloadBytes, body, open)
 	switch {
 	case errors.Is(err, errPayloadTooLarge):
@@ -91,4 +97,41 @@ func buffered(ctx context.Context, limit int64, body mq.Body, open payloadOpener
 		inline.Bytes = content
 	}
 	return inline, nil
+}
+
+// Metadata keys that hand the app an offloaded payload's claim in claimToken mode.
+const (
+	claimTokenKey  = metadataPrefix + "daprmq.claimToken"
+	payloadSizeKey = metadataPrefix + "daprmq.payloadSize"
+	contentTypeKey = metadataPrefix + "daprmq.contentType"
+)
+
+// claimMessage is the message for an offloaded payload the app fetches itself: a binary-mode item's
+// CloudEvent without its data, or, on a rawPayload subscription, a message with no Data. Anything
+// else is dead-lettered: on a CloudEvent subscription the runtime would fail to parse empty Data.
+func (d *PubSub) claimMessage(sub *subscription, topic, queueID, lockID string, body mq.Body, properties map[string]string) (*pubsub.NewMessage, outcome) {
+	_, binaryMode := properties[ceSpecVersion]
+	if !binaryMode && !sub.rawPayload {
+		d.logger.Errorf("daprmq: dead-lettering message %s from %s: in claimToken mode an offloaded payload that isn't a CloudEvent needs a rawPayload subscription", lockID, queueID)
+		return nil, deadLetter
+	}
+
+	msg := &pubsub.NewMessage{Topic: topic, Metadata: deliveryMetadata(properties)}
+	contentType := body.ContentType
+	if binaryMode {
+		event, err := json.Marshal(ceAttributes(body.ContentType, properties))
+		if err != nil {
+			d.logger.Errorf("daprmq: dead-lettering message %s from %s: %v", lockID, queueID, err)
+			return nil, deadLetter
+		}
+		msg.Data, contentType = event, cloudEventContentType
+	}
+	msg.ContentType = &contentType
+	if msg.Metadata == nil {
+		msg.Metadata = map[string]string{}
+	}
+	msg.Metadata[claimTokenKey] = body.ObjectClaimToken
+	msg.Metadata[payloadSizeKey] = strconv.FormatInt(body.PayloadSize, 10)
+	msg.Metadata[contentTypeKey] = body.ContentType
+	return msg, deliver
 }

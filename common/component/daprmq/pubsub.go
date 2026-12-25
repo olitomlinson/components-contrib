@@ -41,6 +41,7 @@ import (
 	mq "github.com/olitomlinson/dapr-mq/sdks/go"
 	"go.uber.org/ratelimit"
 
+	contribMetadata "github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/pubsub"
 	"github.com/dapr/kit/logger"
 	"github.com/dapr/kit/retry"
@@ -91,6 +92,8 @@ type subscription struct {
 	SubscriptionOptions
 	// retryLimiter paces failed messages back to the queue, as Service Bus does.
 	retryLimiter ratelimit.Limiter
+	// rawPayload is set for a rawPayload subscription, whose app takes the payload as is.
+	rawPayload bool
 }
 
 // New returns a DaprMQ pub/sub component for the entity.
@@ -165,7 +168,11 @@ func (d *PubSub) Subscribe(ctx context.Context, req pubsub.SubscribeRequest, han
 	if err != nil {
 		return fmt.Errorf("daprmq: subscription to %s: %w", req.Topic, err)
 	}
-	sub := &subscription{SubscriptionOptions: opts, retryLimiter: ratelimit.NewUnlimited()}
+	rawPayload, err := contribMetadata.IsRawPayload(req.Metadata)
+	if err != nil {
+		return fmt.Errorf("daprmq: subscription to %s: %w", req.Topic, err)
+	}
+	sub := &subscription{SubscriptionOptions: opts, retryLimiter: ratelimit.NewUnlimited(), rawPayload: rawPayload}
 	if opts.MaxRetriableErrorsPerSec > 0 {
 		sub.retryLimiter = ratelimit.New(opts.MaxRetriableErrorsPerSec)
 	}

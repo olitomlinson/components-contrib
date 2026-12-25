@@ -199,13 +199,20 @@ func toMessage(body mq.Body, topic string, properties map[string]string) (*pubsu
 	return msg, nil
 }
 
-func rebuildCloudEvent(body mq.Body, properties map[string]string) ([]byte, error) {
-	event := map[string]any{dataContentTypeCE: body.ContentType}
+// ceAttributes is a binary-mode item's CloudEvent without its data: its ce_* properties, and the
+// item's content type as datacontenttype.
+func ceAttributes(contentType string, properties map[string]string) map[string]any {
+	event := map[string]any{dataContentTypeCE: contentType}
 	for k, v := range properties {
 		if hasCEPrefix(k) {
 			event[strings.ToLower(k[len(cePrefix):])] = v
 		}
 	}
+	return event
+}
+
+func rebuildCloudEvent(body mq.Body, properties map[string]string) ([]byte, error) {
+	event := ceAttributes(body.ContentType, properties)
 	switch {
 	case body.Bytes != nil:
 		event[dataBase64Attr] = base64.StdEncoding.EncodeToString(body.Bytes)
@@ -222,6 +229,12 @@ func rebuildCloudEvent(body mq.Body, properties map[string]string) ([]byte, erro
 
 func hasCEPrefix(key string) bool {
 	return len(key) > len(cePrefix) && strings.EqualFold(key[:len(cePrefix)], cePrefix)
+}
+
+// isCloudEventType reports whether a media type marks a structured-mode CloudEvent.
+func isCloudEventType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == cloudEventContentType
 }
 
 // isJSON reports whether a media type is JSON: application/json or a +json suffix.

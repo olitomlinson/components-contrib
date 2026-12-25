@@ -109,6 +109,21 @@ metadata:
     type: number
     default: '10'
     example: '5'
+  - name: payloadMode
+    description: |
+      How a payload too large to deliver inline reaches the app. "buffer" reads it into the message,
+      up to "maxBufferedPayloadBytes". "claimToken" doesn't read it: a CloudEvent arrives without its
+      data, and a "rawPayload" subscription's message without Data, with the metadata
+      "metadata.daprmq.claimToken", "metadata.daprmq.payloadSize" and "metadata.daprmq.contentType".
+      The app fetches the payload with the claim token (GET /object/{token}) before its handler
+      returns. A structured-mode CloudEvent is buffered in either mode.
+      Set in a subscription's metadata to override it for that subscription.
+    type: string
+    default: '"buffer"'
+    example: '"claimToken"'
+    allowedValues:
+      - buffer
+      - claimToken
   - name: maxBufferedPayloadBytes
     description: |
       The largest offloaded payload read into a message. A payload over the server's inline

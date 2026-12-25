@@ -30,6 +30,14 @@ const (
 	ReceiveModePoll = "poll"
 )
 
+// Payload modes: how a payload too large to deliver inline reaches the app.
+const (
+	// PayloadModeBuffer reads it into the message, up to maxBufferedPayloadBytes.
+	PayloadModeBuffer = "buffer"
+	// PayloadModeClaimToken hands the app its claim token, to fetch the payload itself.
+	PayloadModeClaimToken = "claimToken"
+)
+
 // Metadata is the DaprMQ pub/sub components' metadata.
 type Metadata struct {
 	// DaprMQ REST API base URL.
@@ -65,6 +73,8 @@ type SubscriptionOptions struct {
 	MaxConcurrentHandlers int `mapstructure:"maxConcurrentHandlers"`
 	// The most failed messages returned for redelivery per second; 0 is unlimited.
 	MaxRetriableErrorsPerSec int `mapstructure:"maxRetriableErrorsPerSec"`
+	// How a payload too large to deliver inline reaches the app: "buffer" or "claimToken".
+	PayloadMode string `mapstructure:"payloadMode"`
 	// The largest offloaded payload read into a message; a larger one is dead-lettered. Keep it under
 	// the sidecar's max-body-size.
 	MaxBufferedPayloadBytes int64 `mapstructure:"maxBufferedPayloadBytes"`
@@ -83,6 +93,7 @@ func ParseMetadata(props map[string]string, requireConsumerID bool) (Metadata, e
 		ConcurrencyMode:          pubsub.Parallel,
 		MaxRetriableErrorsPerSec: 10,
 		MaxBufferedPayloadBytes:  3 * 1024 * 1024,
+		PayloadMode:              PayloadModeBuffer,
 	}}
 	if err := kitmd.DecodeMetadata(props, &md); err != nil {
 		return md, err
@@ -135,6 +146,8 @@ func (o *SubscriptionOptions) parse(props map[string]string) error {
 		return errors.New("pollInterval must be greater than 0")
 	case o.MaxConcurrentHandlers < 0:
 		return errors.New("maxConcurrentHandlers must be 0 (unlimited) or more")
+	case o.PayloadMode != PayloadModeBuffer && o.PayloadMode != PayloadModeClaimToken:
+		return errors.New(`payloadMode must be "buffer" or "claimToken"`)
 	case o.MaxBufferedPayloadBytes < 1:
 		return errors.New("maxBufferedPayloadBytes must be at least 1")
 	}
