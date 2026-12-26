@@ -29,6 +29,15 @@ import (
 	"strings"
 	"time"
 
+	// TODO:
+	// "github.com/open-policy-agent/opa/rego" is deprecated: This package is intended
+	// for older projects transitioning from OPA v0.x and will remain for the lifetime
+	// of OPA v1.x, but its use is not recommended. For newer features and behaviours,
+	// such as defaulting to the Rego v1 syntax, use the corresponding components in
+	// the [github.com/open-policy-agent/opa/v1] package instead. See
+	// https://www.openpolicyagent.org/docs/latest/v0-compatibility/ for more
+	// information.
+	//nolint:staticcheck
 	"github.com/open-policy-agent/opa/rego"
 
 	"github.com/dapr/components-contrib/common/httputils"
@@ -263,6 +272,6 @@ func (m *Middleware) getNativeMetadata(metadata middleware.Metadata) (*middlewar
 
 func (m *Middleware) GetComponentMetadata() (metadataInfo contribMetadata.MetadataMap) {
 	metadataStruct := middlewareMetadata{}
-	contribMetadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, contribMetadata.MiddlewareType)
+	_ = contribMetadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, contribMetadata.MiddlewareType)
 	return
 }

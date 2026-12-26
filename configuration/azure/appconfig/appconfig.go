@@ -80,6 +80,15 @@ func NewAzureAppConfigurationStore(logger logger.Logger) configuration.Store {
 	return s
 }
 
+// newRetryOptions builds the Azure SDK retry options from the component metadata.
+func newRetryOptions(m metadata) policy.RetryOptions {
+	return policy.RetryOptions{
+		MaxRetries:    int32(m.MaxRetries), //nolint:gosec
+		RetryDelay:    m.RetryDelay,
+		MaxRetryDelay: m.MaxRetryDelay,
+	}
+}
+
 // Init does metadata and connection parsing.
 func (r *ConfigurationStore) Init(_ context.Context, md configuration.Metadata) error {
 	r.metadata = metadata{}
@@ -92,11 +101,7 @@ func (r *ConfigurationStore) Init(_ context.Context, md configuration.Metadata) 
 		Telemetry: policy.TelemetryOptions{
 			ApplicationID: "dapr-" + logger.DaprVersion,
 		},
-		Retry: policy.RetryOptions{
-			MaxRetries:    int32(r.metadata.MaxRetries), //nolint:gosec
-			RetryDelay:    r.metadata.MaxRetryDelay,
-			MaxRetryDelay: r.metadata.MaxRetryDelay,
-		},
+		Retry: newRetryOptions(r.metadata),
 	}
 
 	options := azappconfig.ClientOptions{
@@ -153,13 +158,7 @@ func (r *ConfigurationStore) Get(ctx context.Context, req *configuration.GetRequ
 				return &configuration.GetResponse{}, err
 			}
 
-			item := &configuration.Item{
-				Metadata: map[string]string{},
-			}
-			item.Value = *resp.Value
-			if resp.Label != nil {
-				item.Metadata["label"] = *resp.Label
-			}
+			item := settingToConfigurationItem(resp.Setting)
 
 			items[key] = item
 		}
@@ -187,16 +186,11 @@ func (r *ConfigurationStore) getAll(ctx context.Context, req *configuration.GetR
 
 	for allSettingsPgr.More() {
 		timeoutContext, cancel := context.WithTimeout(ctx, r.metadata.RequestTimeout)
-		defer cancel()
-		if revResp, err := allSettingsPgr.NextPage(timeoutContext); err == nil {
+		revResp, err := allSettingsPgr.NextPage(timeoutContext)
+		cancel()
+		if err == nil {
 			for _, setting := range revResp.Settings {
-				item := &configuration.Item{
-					Metadata: map[string]string{},
-				}
-				item.Value = *setting.Value
-				if setting.Label != nil {
-					item.Metadata["label"] = *setting.Label
-				}
+				item := settingToConfigurationItem(setting)
 
 				items[*setting.Key] = item
 			}
@@ -207,12 +201,29 @@ func (r *ConfigurationStore) getAll(ctx context.Context, req *configuration.GetR
 	return items, nil
 }
 
+func settingToConfigurationItem(setting azappconfig.Setting) *configuration.Item {
+	item := &configuration.Item{
+		Metadata: map[string]string{},
+	}
+	if setting.Value != nil {
+		item.Value = *setting.Value
+	}
+	if setting.Label != nil {
+		item.Metadata["label"] = *setting.Label
+	}
+	if setting.ContentType != nil {
+		item.Metadata["contentType"] = *setting.ContentType
+	}
+
+	return item
+}
+
 func (r *ConfigurationStore) getLabelFromMetadata(metadata map[string]string) *string {
 	type labelMetadata = struct {
 		Label string `mapstructure:"label"`
 	}
 	var label labelMetadata
-	kitmd.DecodeMetadata(metadata, &label)
+	_ = kitmd.DecodeMetadata(metadata, &label)
 
 	if label.Label != "" {
 		return to.Ptr(label.Label)
@@ -313,7 +324,7 @@ func (r *ConfigurationStore) getSentinelKeyFromMetadata(metadata map[string]stri
 		SentinelKey string `mapstructure:"sentinelKey"`
 	}
 	var sentinelKey sentinelKeyMetadata
-	kitmd.DecodeMetadata(metadata, &sentinelKey)
+	_ = kitmd.DecodeMetadata(metadata, &sentinelKey)
 
 	if sentinelKey.SentinelKey != "" {
 		return sentinelKey.SentinelKey
@@ -352,6 +363,6 @@ func (r *ConfigurationStore) Close() error {
 // GetComponentMetadata returns the metadata of the component.
 func (r *ConfigurationStore) GetComponentMetadata() (metadataInfo contribMetadata.MetadataMap) {
 	metadataStruct := metadata{}
-	contribMetadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, contribMetadata.ConfigurationStoreType)
+	_ = contribMetadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, contribMetadata.ConfigurationStoreType)
 	return
 }

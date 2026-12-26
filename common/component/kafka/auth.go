@@ -26,13 +26,14 @@ func updatePasswordAuthInfo(config *sarama.Config, metadata *KafkaMetadata, sasl
 	config.Net.SASL.Enable = true
 	config.Net.SASL.User = saslUsername
 	config.Net.SASL.Password = saslPassword
-	if metadata.SaslMechanism == "SHA-256" {
+	switch metadata.SaslMechanism {
+	case "SHA-256":
 		config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient { return &XDGSCRAMClient{HashGeneratorFcn: SHA256} }
 		config.Net.SASL.Mechanism = sarama.SASLTypeSCRAMSHA256
-	} else if metadata.SaslMechanism == "SHA-512" {
+	case "SHA-512":
 		config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient { return &XDGSCRAMClient{HashGeneratorFcn: SHA512} }
 		config.Net.SASL.Mechanism = sarama.SASLTypeSCRAMSHA512
-	} else {
+	default:
 		config.Net.SASL.Mechanism = sarama.SASLTypePlaintext
 	}
 }
@@ -44,6 +45,11 @@ func updateMTLSAuthInfo(config *sarama.Config, metadata *KafkaMetadata) error {
 	cert, err := tls.X509KeyPair([]byte(metadata.TLSClientCert), []byte(metadata.TLSClientKey))
 	if err != nil {
 		return fmt.Errorf("unable to load client certificate and key pair. Err: %w", err)
+	}
+	if config.Net.TLS.Config == nil {
+		// updateTLSConfig leaves this nil when caCert is omitted and skipVerify is
+		// false, so the sidecar falls back to the OS trust store (RootCAs unset).
+		config.Net.TLS.Config = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	config.Net.TLS.Config.Certificates = []tls.Certificate{cert}
 	return nil
@@ -74,6 +80,23 @@ func updateTLSConfig(config *sarama.Config, metadata *KafkaMetadata) error {
 
 func updateOidcAuthInfo(config *sarama.Config, metadata *KafkaMetadata) error {
 	tokenProvider := metadata.getOAuthTokenSource()
+
+	if metadata.TLSCaCert != "" {
+		err := tokenProvider.addCa(metadata.TLSCaCert)
+		if err != nil {
+			return fmt.Errorf("kafka: error setting oauth client trusted CA: %w", err)
+		}
+	}
+
+	config.Net.SASL.Enable = true
+	config.Net.SASL.Mechanism = sarama.SASLTypeOAuth
+	config.Net.SASL.TokenProvider = tokenProvider
+
+	return nil
+}
+
+func updateOidcPrivateKeyJWTAuthInfo(config *sarama.Config, metadata *KafkaMetadata) error {
+	tokenProvider := metadata.getOAuthTokenSourcePrivateKeyJWT()
 
 	if metadata.TLSCaCert != "" {
 		err := tokenProvider.addCa(metadata.TLSCaCert)

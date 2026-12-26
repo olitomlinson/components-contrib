@@ -34,6 +34,10 @@ jobs:
   generate-matrix:
     runs-on: ubuntu-22.04
     steps:
+    - name: Set default checkout ref
+      run: |
+        echo "CHECKOUT_REF=${{ github.sha }}" >> $GITHUB_ENV
+
     - name: Parse repository_dispatch payload
       if: github.event_name == 'repository_dispatch'
       working-directory: ${{ github.workspace }}
@@ -44,7 +48,7 @@ jobs:
         fi
 
     - name: Check out code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: ${{ env.CHECKOUT_REPO }}
         ref: ${{ env.CHECKOUT_REF }}
@@ -82,6 +86,12 @@ jobs:
   certification:
     name: ${{ matrix.component }} certification
 
+    # Only authenticated tests share a concurrency group across workflow runs.
+    concurrency:
+      group: component-test-${{ matrix.authenticated && matrix.component || format('{0}-{1}-{2}', github.run_id, github.run_attempt, strategy.job-index) }}
+      cancel-in-progress: false
+      queue: max
+
     # Add "id-token" with the intended permissions.
     # Needed by the 'Authenticate to Google Cloud' step.
     permissions:
@@ -109,7 +119,7 @@ jobs:
     - name: Set default payload repo and ref
       run: |
         echo "CHECKOUT_REPO=${{ github.repository }}" >> $GITHUB_ENV
-        echo "CHECKOUT_REF=${{ github.ref }}" >> $GITHUB_ENV
+        echo "CHECKOUT_REF=${{ github.sha }}" >> $GITHUB_ENV
 
     - name: Parse repository_dispatch payload
       if: github.event_name == 'repository_dispatch'
@@ -120,18 +130,24 @@ jobs:
         fi
 
     - name: Check out code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: ${{ env.CHECKOUT_REPO }}
         ref: ${{ env.CHECKOUT_REF }}
 
     - name: Configure environment
+      env:
+        CERTIFICATION_TEST_PATH: ${{ matrix.test-path }}
+        TEST_COMPONENT_ID: ${{ matrix.component }}
       run: |
         # Output file
         echo "TEST_OUTPUT_FILE_PREFIX=$GITHUB_WORKSPACE/test_report" >> $GITHUB_ENV
 
         # Certification test and source path
-        TEST_COMPONENT=$(echo "${{ matrix.component }}" | sed -E 's/\./\//g')
+        TEST_COMPONENT="$CERTIFICATION_TEST_PATH"
+        if [ -z "$TEST_COMPONENT" ]; then
+          TEST_COMPONENT=$(echo "$TEST_COMPONENT_ID" | sed -E 's/\./\//g')
+        fi
         echo "TEST_PATH=tests/certification/${TEST_COMPONENT}" >> $GITHUB_ENV
         SOURCE_PATH="github.com/dapr/components-contrib/${TEST_COMPONENT}"
         echo "SOURCE_PATH=$SOURCE_PATH" >> $GITHUB_ENV
@@ -142,7 +158,7 @@ jobs:
         # Current time (used by Terraform)
         echo "CURRENT_TIME=$(date --rfc-3339=date)" >> ${GITHUB_ENV}
 
-    - uses: Azure/login@v1
+    - uses: Azure/login@v3
       with:
         creds: ${{ secrets.AZURE_CREDENTIALS }}
       if: matrix.required-secrets != ''
@@ -174,7 +190,7 @@ jobs:
     - id: 'auth'
       if: matrix.require-gcp-credentials == 'true'
       name: 'Authenticate to Google Cloud'
-      uses: 'google-github-actions/auth@v1'
+      uses: 'google-github-actions/auth@v3'
       with:
         token_format: 'access_token'
         workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_NAME }}
@@ -198,7 +214,7 @@ jobs:
         done
 
     - name: Setup Terraform
-      uses: hashicorp/setup-terraform@v2.0.3
+      uses: hashicorp/setup-terraform@v4.0.1
       if: matrix.require-terraform == 'true'
 
     - name: Set Cloudflare env vars
@@ -215,19 +231,38 @@ jobs:
         echo "AWS_SECRET_KEY=${{ secrets.AWS_SECRET_KEY }}" >> $GITHUB_ENV
 
     - name: Configure AWS Credentials
-      uses: aws-actions/configure-aws-credentials@v1
+      uses: aws-actions/configure-aws-credentials@v6.2.2
       if: matrix.require-aws-credentials == 'true'
       with:
         aws-access-key-id: "${{ secrets.AWS_ACCESS_KEY }}"
         aws-secret-access-key: "${{ secrets.AWS_SECRET_KEY }}"
         aws-region: "${{ env.AWS_REGION }}"
 
+    - name: Set RavenDB env vars
+      if: matrix.require-ravendb-credentials == 'true'
+      env:
+        RAVENDBLICENSE: ${{ secrets.RAVENDBLICENSE }}
+      run: |
+        if [ -z "$RAVENDBLICENSE" ]; then
+          echo "::error::RAVENDBLICENSE secret is not set"
+          exit 1
+        fi
+        {
+          echo "RAVENDBLICENSE<<EOF_RAVENDBLICENSE"
+          echo "$RAVENDBLICENSE"
+          echo "EOF_RAVENDBLICENSE"
+        } >> "$GITHUB_ENV"
+
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@v4
+      uses: actions/setup-go@v7
       with:
         go-version-file: 'go.mod'
         cache: 'false'
+
+    - name: Start KinD
+      uses: helm/kind-action@v1.13.0
+      if: matrix.require-kind == 'true'
 
     - name: Download Go dependencies
       working-directory: ${{ env.TEST_PATH }}
@@ -249,8 +284,8 @@ jobs:
       continue-on-error: false
       working-directory: ${{ env.TEST_PATH }}
       env:
-        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY }}
-        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_KEY }}
+        AWS_ACCESS_KEY_ID: ${{ contains(matrix.component, '.aws-floci.') && 'test' || secrets.AWS_ACCESS_KEY }}
+        AWS_SECRET_ACCESS_KEY: ${{ contains(matrix.component, '.aws-floci.') && 'test' || secrets.AWS_SECRET_KEY }}
         AWS_REGION: "${{ env.AWS_REGION }}"
       run: |
         echo "Running certification tests for ${{ matrix.component }} ... "
@@ -291,8 +326,12 @@ jobs:
           echo "CERTIFICATION_FAILURE=false" >> $GITHUB_ENV
         fi
 
+    - name: Catch Floci test failures
+      if: failure() && contains(matrix.component, '.aws-floci.')
+      run: echo "CERTIFICATION_FAILURE=true" >> $GITHUB_ENV
+
     - name: Upload Cert Coverage Report File
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       if: github.event_name == 'schedule'
       with:
         name: ${{ matrix.component }}_cert_code_cov
@@ -311,7 +350,7 @@ jobs:
         fi
 
     - name: Upload result files
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       if: always()
       with:
         name: ${{ matrix.component }}_result_files
@@ -325,6 +364,10 @@ jobs:
       with:
         name: ${{ matrix.component }}_certification_test
         path: ${{ env.TEST_OUTPUT_FILE_PREFIX }}_certification.*
+
+    - name: Retrieve infrastructure failure logs
+      if: failure() && matrix.logs-script != ''
+      run: .github/scripts/components-scripts/${{ matrix.logs-script }}
 
     - name: Run destroy script
       if: always() && matrix.destroy-script != ''
@@ -349,17 +392,20 @@ jobs:
 
       - name: Download test result artifact
         if: always() && env.PR_NUMBER != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         id: testresults
         with:
-          # name: not being specified which will result in all artifacts being downloaded
+          # Download all per-component result file artifacts and flatten them
+          # into a single directory
+          pattern: '*_result_files'
+          merge-multiple: true
           path: tmp/result_files
 
       - name: Build message
         if: always() && env.PR_NUMBER != ''
         # Abusing of the github-script action to be able to write this in JS
-        uses: actions/github-script@v6
+        uses: actions/github-script@v9
         with:
           script: |
             const allComponents = JSON.parse('${{ needs.generate-matrix.outputs.test-matrix }}')

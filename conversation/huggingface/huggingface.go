@@ -37,13 +37,11 @@ type Huggingface struct {
 func NewHuggingface(logger logger.Logger) conversation.Conversation {
 	h := &Huggingface{
 		logger: logger,
+		LLM:    langchaingokit.New(logger),
 	}
 
 	return h
 }
-
-// Default model - using a popular and reliable model
-const defaultModel = "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"
 
 // Default HuggingFace OpenAI-compatible endpoint
 const defaultEndpoint = "https://router.huggingface.co/hf-inference/models/{{model}}/v1"
@@ -55,38 +53,41 @@ func (h *Huggingface) Init(ctx context.Context, meta conversation.Metadata) erro
 		return err
 	}
 
-	model := defaultModel
-	if m.Model != "" {
-		model = m.Model
-	}
-
+	// Resolve model via central helper (uses metadata, then env var, then default)
+	model := conversation.GetHuggingFaceModel(m.Model)
 	endpoint := strings.Replace(defaultEndpoint, "{{model}}", model, 1)
 	if m.Endpoint != "" {
 		endpoint = m.Endpoint
 	}
 
+	headers, err := conversation.ParseHeaders(m.Headers)
+	if err != nil {
+		return err
+	}
+
 	// Create options for OpenAI client using HuggingFace's OpenAI-compatible API
 	// This is a workaround for issues with the native HuggingFace langchaingo implementation
-	options := []openai.Option{
-		openai.WithModel(model),
-		openai.WithToken(m.Key),
-		openai.WithBaseURL(endpoint),
-	}
+	options := conversation.BuildOpenAIClientOptions(model, m.Key, endpoint, headers)
 
 	llm, err := openai.New(options...)
 	if err != nil {
 		return err
 	}
 
-	h.LLM.Model = llm
+	h.Model = llm
+	h.SetModel(model)
+	h.SetDefaultMaxTokens(m.MaxTokens)
+	// The Hugging Face router proxies many OpenAI-compatible backends that
+	// only honor the legacy max_tokens field, not max_completion_tokens.
+	h.SetPostCallOptions(openai.WithLegacyMaxTokensField())
 
-	if m.CacheTTL != "" {
-		cachedModel, cacheErr := conversation.CacheModel(ctx, m.CacheTTL, h.LLM.Model)
+	if m.ResponseCacheTTL != nil {
+		cachedModel, cacheErr := conversation.CacheResponses(ctx, m.ResponseCacheTTL, h.Model)
 		if cacheErr != nil {
 			return cacheErr
 		}
 
-		h.LLM.Model = cachedModel
+		h.Model = cachedModel
 	}
 
 	return nil
@@ -94,7 +95,7 @@ func (h *Huggingface) Init(ctx context.Context, meta conversation.Metadata) erro
 
 func (h *Huggingface) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := conversation.LangchainMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.ConversationType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.ConversationType)
 	return
 }
 

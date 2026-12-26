@@ -31,6 +31,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/dapr/components-contrib/bindings"
+	common "github.com/dapr/components-contrib/common/component/rabbitmq"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/kit/logger"
 	kitmd "github.com/dapr/kit/metadata"
@@ -179,7 +180,7 @@ func dial(uri string) (conn *amqp.Connection, ch *amqp.Channel, err error) {
 
 	ch, err = conn.Channel()
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, nil, err
 	}
 
@@ -198,7 +199,7 @@ func dialTLS(uri string, tlsConfig *tls.Config, externalAuth bool) (conn *amqp.C
 
 	ch, err = conn.Channel()
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, nil, err
 	}
 
@@ -228,11 +229,6 @@ func (r *RabbitMQ) Invoke(ctx context.Context, req *bindings.InvokeRequest) (*bi
 		pub.Headers[k] = v
 	}
 
-	contentType, ok := metadata.TryGetContentType(req.Metadata)
-	if ok {
-		pub.ContentType = contentType
-	}
-
 	// The default time to live has been set in the queue
 	// We allow overriding on each call, by setting a value in request metadata
 	ttl, ok, err := metadata.TryGetTTL(req.Metadata)
@@ -251,6 +247,8 @@ func (r *RabbitMQ) Invoke(ctx context.Context, req *bindings.InvokeRequest) (*bi
 	if ok {
 		pub.Priority = priority
 	}
+
+	common.ApplyMetadataToPublishing(req.Metadata, &pub)
 
 	err = ch.PublishWithContext(ctx, "", r.metadata.QueueName, false, false, pub)
 	if err != nil {
@@ -284,10 +282,12 @@ func (r *RabbitMQ) parseMetadata(meta bindings.Metadata) error {
 			return fmt.Errorf("can't parse maxPriority field: %s", err)
 		}
 
-		maxPriority := uint8(parsedVal)
+		var maxPriority uint8
 		if parsedVal > 255 {
 			// Overflow
 			maxPriority = math.MaxUint8
+		} else {
+			maxPriority = uint8(parsedVal) // bounded by check above
 		}
 
 		m.MaxPriority = &maxPriority
@@ -352,18 +352,21 @@ func (r *RabbitMQ) parseMetadata(meta bindings.Metadata) error {
 }
 
 func (r *RabbitMQ) declareQueue(channel *amqp.Channel) (amqp.Queue, error) {
+	return channel.QueueDeclare(r.metadata.QueueName, r.metadata.Durable, r.metadata.DeleteWhenUnused, r.metadata.Exclusive, false, r.queueArguments())
+}
+
+func (r *RabbitMQ) queueArguments() amqp.Table {
 	args := amqp.Table{}
 	if r.metadata.DefaultQueueTTL != nil {
-		// Value in ms
-		ttl := *r.metadata.DefaultQueueTTL / time.Millisecond
-		args[rabbitMQQueueMessageTTLKey] = int(ttl)
+		// AMQP encodes Go int as 32-bit, so keep milliseconds as int64.
+		args[rabbitMQQueueMessageTTLKey] = r.metadata.DefaultQueueTTL.Milliseconds()
 	}
 
 	if r.metadata.MaxPriority != nil {
 		args[rabbitMQMaxPriorityKey] = *r.metadata.MaxPriority
 	}
 
-	return channel.QueueDeclare(r.metadata.QueueName, r.metadata.Durable, r.metadata.DeleteWhenUnused, r.metadata.Exclusive, false, args)
+	return args
 }
 
 func (r *RabbitMQ) Read(ctx context.Context, handler bindings.Handler) error {
@@ -473,9 +476,9 @@ func (r *RabbitMQ) handleMessage(ctx context.Context, handler bindings.Handler, 
 			// Passthrough any custom metadata to the handler.
 			for k, v := range d.Headers {
 				if s, ok := v.(string); ok {
-					// Escape the key and value to ensure they are valid URL query parameters.
+					// Escape the key to ensure they are valid URL query parameters.
 					// This is necessary for them to be sent as HTTP Metadata.
-					metadata[url.QueryEscape(k)] = url.QueryEscape(s)
+					metadata[url.QueryEscape(k)] = s
 				}
 			}
 
@@ -484,9 +487,9 @@ func (r *RabbitMQ) handleMessage(ctx context.Context, handler bindings.Handler, 
 				Metadata: metadata,
 			})
 			if err != nil {
-				ch.Nack(d.DeliveryTag, false, true)
+				_ = ch.Nack(d.DeliveryTag, false, true)
 			} else {
-				ch.Ack(d.DeliveryTag, false)
+				_ = ch.Ack(d.DeliveryTag, false)
 			}
 		}
 	}
@@ -521,7 +524,7 @@ func (r *RabbitMQ) connect() error {
 		return err
 	}
 
-	ch.Qos(r.metadata.PrefetchCount, 0, true)
+	_ = ch.Qos(r.metadata.PrefetchCount, 0, true)
 	q, err := r.declareQueue(ch)
 	if err != nil {
 		return err
@@ -566,6 +569,6 @@ func (r *RabbitMQ) reset() (err error) {
 
 func (r *RabbitMQ) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := rabbitMQMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.BindingType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.BindingType)
 	return
 }

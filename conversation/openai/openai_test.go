@@ -26,16 +26,18 @@ import (
 
 func TestInit(t *testing.T) {
 	testCases := []struct {
-		name     string
-		metadata map[string]string
-		testFn   func(*testing.T, *OpenAI, error)
+		name          string
+		metadata      map[string]string
+		expectedModel string
+		testFn        func(*testing.T, *OpenAI, error)
 	}{
 		{
 			name: "with default endpoint",
 			metadata: map[string]string{
 				"key":   "test-key",
-				"model": "gpt-4",
+				"model": conversation.DefaultOpenAIModel,
 			},
+			expectedModel: conversation.DefaultOpenAIModel,
 			testFn: func(t *testing.T, o *OpenAI, err error) {
 				require.NoError(t, err)
 				assert.NotNil(t, o.LLM)
@@ -45,9 +47,10 @@ func TestInit(t *testing.T) {
 			name: "with custom endpoint",
 			metadata: map[string]string{
 				"key":      "test-key",
-				"model":    "gpt-4",
+				"model":    conversation.DefaultOpenAIModel,
 				"endpoint": "https://api.openai.com/v1",
 			},
+			expectedModel: conversation.DefaultOpenAIModel,
 			testFn: func(t *testing.T, o *OpenAI, err error) {
 				require.NoError(t, err)
 				assert.NotNil(t, o.LLM)
@@ -56,10 +59,21 @@ func TestInit(t *testing.T) {
 			},
 		},
 		{
+			name: "with custom model name",
+			metadata: map[string]string{
+				"key":   "test-key",
+				"model": "gpt-4o",
+			},
+			expectedModel: "gpt-4o",
+			testFn: func(t *testing.T, o *OpenAI, err error) {
+				require.NoError(t, err)
+			},
+		},
+		{
 			name: "with apiType azure and missing apiVersion",
 			metadata: map[string]string{
 				"key":      "test-key",
-				"model":    "gpt-4",
+				"model":    conversation.DefaultOpenAIModel,
 				"apiType":  "azure",
 				"endpoint": "https://custom-endpoint.openai.azure.com/",
 			},
@@ -72,11 +86,11 @@ func TestInit(t *testing.T) {
 			name: "with apiType azure and custom apiVersion",
 			metadata: map[string]string{
 				"key":        "test-key",
-				"model":      "gpt-4",
 				"apiType":    "azure",
 				"endpoint":   "https://custom-endpoint.openai.azure.com/",
 				"apiVersion": "2025-01-01-preview",
 			},
+			expectedModel: conversation.DefaultAzureOpenAIModel,
 			testFn: func(t *testing.T, o *OpenAI, err error) {
 				require.NoError(t, err)
 				assert.NotNil(t, o.LLM)
@@ -86,7 +100,7 @@ func TestInit(t *testing.T) {
 			name: "with apiType azure but missing endpoint",
 			metadata: map[string]string{
 				"key":        "test-key",
-				"model":      "gpt-4",
+				"model":      conversation.DefaultOpenAIModel,
 				"apiType":    "azure",
 				"apiVersion": "2025-01-01-preview",
 			},
@@ -104,7 +118,11 @@ func TestInit(t *testing.T) {
 					Properties: tc.metadata,
 				},
 			})
-			tc.testFn(t, o.(*OpenAI), err)
+			inner := o.(*OpenAI)
+			tc.testFn(t, inner, err)
+			if tc.expectedModel != "" {
+				assert.Equal(t, tc.expectedModel, inner.GetModel(), "LLM model name must be set on the response after Init")
+			}
 		})
 	}
 }
@@ -128,7 +146,6 @@ func TestEndpointInMetadata(t *testing.T) {
 		return keys
 	}())
 
-	// Verify endpoint field exists (note: field names are capitalized in metadata)
-	_, exists := md["Endpoint"]
-	assert.True(t, exists, "Endpoint field should exist in metadata")
+	_, exists := md["endpoint"]
+	assert.True(t, exists, "endpoint field should exist in metadata")
 }

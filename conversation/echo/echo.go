@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -31,8 +32,16 @@ import (
 
 // Echo implement is only for test.
 type Echo struct {
-	model  string
+	md     EchoMetadata
 	logger logger.Logger
+}
+
+// EchoMetadata is the metadata for the echo component.
+type EchoMetadata struct {
+	// MaxTokens is a component-level default cap on the number of "tokens"
+	// (whitespace-delimited words) echoed back for every request; a
+	// request-level MaxTokens greater than zero overrides it.
+	MaxTokens *int64 `json:"maxTokens,omitempty" mapstructure:"maxTokens"`
 }
 
 func NewEcho(logger logger.Logger) conversation.Conversation {
@@ -44,29 +53,30 @@ func NewEcho(logger logger.Logger) conversation.Conversation {
 }
 
 func (e *Echo) Init(ctx context.Context, meta conversation.Metadata) error {
-	r := &conversation.Request{}
-	err := kmeta.DecodeMetadata(meta.Properties, r)
-	if err != nil {
+	md := EchoMetadata{}
+	if err := kmeta.DecodeMetadata(meta.Properties, &md); err != nil {
 		return err
 	}
-
-	e.model = r.Model
-
+	e.md = md
 	return nil
 }
 
 func (e *Echo) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
-	metadataStruct := conversation.Request{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
+	metadataStruct := EchoMetadata{}
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.ConversationType)
 	return
 }
 
 // Converse returns one output per input message.
 func (e *Echo) Converse(ctx context.Context, r *conversation.Request) (res *conversation.Response, err error) {
 	if r == nil || r.Message == nil {
+		var conversationContext string
+		if r != nil {
+			conversationContext = r.ConversationContext
+		}
 		return &conversation.Response{
-			ConversationContext: r.ConversationContext,
 			Outputs:             []conversation.Result{},
+			ConversationContext: conversationContext,
 		}, nil
 	}
 
@@ -102,6 +112,8 @@ func (e *Echo) Converse(ctx context.Context, r *conversation.Request) (res *conv
 					for argName := range propMap {
 						argNames = append(argNames, argName)
 					}
+					// sort the arg names to keep deterministic order for tests
+					sort.Strings(argNames)
 				}
 			}
 
@@ -118,6 +130,10 @@ func (e *Echo) Converse(ctx context.Context, r *conversation.Request) (res *conv
 
 	// iterate over each message in the request to echo back the content in the response. We respond with the acummulated content of the message parts and tool responses
 	contentFromMessaged := make([]string, 0, len(*r.Message))
+	reasoning := make([]string, 0, 1)
+	if r.ReasoningEffort != nil && *r.ReasoningEffort != "" {
+		reasoning = append(reasoning, "reasoning effort: "+*r.ReasoningEffort)
+	}
 	for _, message := range *r.Message {
 		for _, part := range message.Parts {
 			switch p := part.(type) {
@@ -130,22 +146,53 @@ func (e *Echo) Converse(ctx context.Context, r *conversation.Request) (res *conv
 			case llms.ToolCallResponse:
 				// show tool responses on the request like on multi-turn conversations
 				contentFromMessaged = append(contentFromMessaged, fmt.Sprintf("Tool Response for tool ID '%s' with name '%s': %s", p.ToolCallID, p.Name, p.Content))
+			case conversation.ReasoningContent:
+				// reasoning sent back on an assistant message is echoed as reasoning, not as content
+				reasoning = append(reasoning, p.Text)
 			default:
 				return nil, fmt.Errorf("found invalid content type as input for %v", p)
 			}
 		}
 	}
 
+	responseContent := strings.Join(contentFromMessaged, "\n")
+	words := strings.Fields(responseContent)
+	promptTokens := uint64(len(words))
+
 	stopReason := "stop"
 	if len(toolCalls) > 0 {
 		stopReason = "tool_calls"
 		// follows openai spec for tool_calls finish reason https://platform.openai.com/docs/api-reference/chat/object
 	}
+
+	// A request-level MaxTokens greater than zero overrides the component
+	// metadata default; zero or negative request values are treated as unset,
+	// matching langchaingokit's precedence for the real providers. One echo
+	// "token" is one whitespace-delimited word, approximating tokens by word
+	// count (ref: https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them);
+	// truncation joins the kept words with single spaces.
+	var maxTokens int64
+	switch {
+	case r.MaxTokens != nil && *r.MaxTokens > 0:
+		maxTokens = *r.MaxTokens
+	case e.md.MaxTokens != nil:
+		maxTokens = *e.md.MaxTokens
+	}
+
+	completionTokens := promptTokens
+	if maxTokens > 0 && int64(len(words)) > maxTokens {
+		responseContent = strings.Join(words[:maxTokens], " ")
+		completionTokens = uint64(maxTokens)
+		// follows openai spec for length finish reason on truncation
+		stopReason = "length"
+	}
+
 	choice := conversation.Choice{
 		FinishReason: stopReason,
 		Index:        0,
 		Message: conversation.Message{
-			Content: strings.Join(contentFromMessaged, "\n"),
+			Content:   responseContent,
+			Reasoning: strings.Join(reasoning, "\n"),
 		},
 	}
 
@@ -158,9 +205,16 @@ func (e *Echo) Converse(ctx context.Context, r *conversation.Request) (res *conv
 		Choices:    []conversation.Choice{choice},
 	}
 
+	usage := &conversation.Usage{
+		CompletionTokens: completionTokens,
+		PromptTokens:     promptTokens,
+		TotalTokens:      promptTokens + completionTokens,
+	}
+
 	res = &conversation.Response{
 		ConversationContext: r.ConversationContext,
 		Outputs:             []conversation.Result{output},
+		Usage:               usage,
 	}
 
 	return res, nil

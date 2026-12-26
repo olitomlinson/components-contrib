@@ -47,6 +47,9 @@ type Firestore struct {
 }
 
 type firestoreMetadata struct {
+	// TODO: update these to use camel case instead in future
+
+	// TODO: rm type field? It's stable component but this field is NOT used anywhere except in tests.
 	Type                string `json:"type"`
 	ProjectID           string `json:"project_id" mapstructure:"project_id"`
 	PrivateKeyID        string `json:"private_key_id" mapstructure:"private_key_id"`
@@ -170,7 +173,7 @@ func (f *Firestore) Delete(ctx context.Context, req *state.DeleteRequest) error 
 
 func (f *Firestore) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := firestoreMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
 	return
 }
 
@@ -219,7 +222,7 @@ func (f *Firestore) Close() error {
 	return nil
 }
 
-func getGCPClient(ctx context.Context, metadata *firestoreMetadata, l logger.Logger) (*datastore.Client, error) {
+func getGCPClient(_ context.Context, metadata *firestoreMetadata, l logger.Logger) (*datastore.Client, error) {
 	var gcpClient *datastore.Client
 	var err error
 
@@ -233,7 +236,7 @@ func getGCPClient(ctx context.Context, metadata *firestoreMetadata, l logger.Log
 			return nil, err
 		}
 
-		opt := option.WithCredentialsJSON(b)
+		opt := option.WithCredentialsJSON(b) //nolint:staticcheck // SA1019: deprecated by the google.golang.org/api update. Kept to avoid a behavior change in a dependency-only update.
 		gcpClient, err = datastore.NewClient(context.Background(), metadata.ProjectID, opt)
 		if err != nil {
 			return nil, err
@@ -247,7 +250,7 @@ func getGCPClient(ctx context.Context, metadata *firestoreMetadata, l logger.Log
 		// see: https://cloud.google.com/pubsub/docs/emulator#env
 		if metadata.ConnectionEndpoint != "" {
 			l.Debugf("setting GCP Datastore Emulator environment variable to 'DATASTORE_EMULATOR_HOST=%s'", metadata.ConnectionEndpoint)
-			os.Setenv("DATASTORE_EMULATOR_HOST", metadata.ConnectionEndpoint)
+			_ = os.Setenv("DATASTORE_EMULATOR_HOST", metadata.ConnectionEndpoint) //nolint:errcheck // legacy behavior preserved
 		}
 		gcpClient, err = datastore.NewClient(context.Background(), metadata.ProjectID)
 		if err != nil {

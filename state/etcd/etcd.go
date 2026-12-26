@@ -77,6 +77,7 @@ func newETCD(logger logger.Logger, schema schemaMarshaller) state.Store {
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 	}
 	s.BulkStore = state.NewDefaultBulkStore(s)
@@ -123,7 +124,7 @@ func (e *Etcd) ParseClientFromConfig(etcdConfig *etcdConfig) (*clientv3.Client, 
 
 	config := clientv3.Config{
 		Endpoints:   endpoints,
-		DialTimeout: 5 * time.Second,
+		DialTimeout: 5 * time.Second, // TODO: make this configurable
 		TLS:         tlsConfig,
 	}
 	client, err := clientv3.New(config)
@@ -177,53 +178,10 @@ func (e *Etcd) Get(ctx context.Context, req *state.GetRequest) (*state.GetRespon
 
 // Set saves a Etcd KV item.
 func (e *Etcd) Set(ctx context.Context, req *state.SetRequest) error {
-	ttlInSeconds, err := e.doSetValidateParameters(req)
-	if err != nil {
-		return err
-	}
-
-	keyWithPath := e.keyPrefixPath + "/" + req.Key
-	err = e.doValidateEtag(keyWithPath, req.ETag, req.Options.Concurrency)
-	if err != nil {
-		return err
-	}
-
-	return e.doSet(ctx, keyWithPath, req.Value, req.ETag, ttlInSeconds)
-}
-
-func (e *Etcd) doSet(ctx context.Context, key string, val any, etag *string, ttlInSeconds *int64) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	reqVal, err := e.schema.encode(val, ttlInSeconds)
-	if err != nil {
-		return err
-	}
-
-	var leaseID clientv3.LeaseID
-	if ttlInSeconds != nil {
-		var resp *clientv3.LeaseGrantResponse
-		resp, err = e.client.Grant(ctx, *ttlInSeconds)
-		if err != nil {
-			return fmt.Errorf("couldn't grant lease %s: %w", key, err)
-		}
-		leaseID = resp.ID
-	}
-
-	if etag != nil {
-		etag, _ := strconv.ParseInt(*etag, 10, 64)
-		_, err = e.client.Txn(ctx).
-			If(clientv3.Compare(clientv3.ModRevision(key), "=", etag)).
-			Then(clientv3.OpPut(key, reqVal, clientv3.WithLease(leaseID))).
-			Commit()
-	} else {
-		_, err = e.client.Put(ctx, key, reqVal, clientv3.WithLease(leaseID))
-	}
-	if err != nil {
-		return fmt.Errorf("couldn't set key %s: %w", key, err)
-	}
-
-	return nil
+	return e.multi(ctx, []state.TransactionalStateOperation{*req})
 }
 
 func (e *Etcd) doSetValidateParameters(req *state.SetRequest) (*int64, error) {
@@ -242,73 +200,44 @@ func (e *Etcd) doSetValidateParameters(req *state.SetRequest) (*int64, error) {
 
 // Delete performes a Etcd KV delete operation.
 func (e *Etcd) Delete(ctx context.Context, req *state.DeleteRequest) error {
-	if err := state.CheckRequestOptions(req.Options); err != nil {
-		return err
-	}
-
-	keyWithPath := e.keyPrefixPath + "/" + req.Key
-
-	if err := e.doValidateEtag(keyWithPath, req.ETag, req.Options.Concurrency); err != nil {
-		return err
-	}
-
-	return e.doDelete(ctx, keyWithPath, req.ETag)
-}
-
-func (e *Etcd) doDelete(ctx context.Context, key string, etag *string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	var err error
-	if etag != nil {
-		etag, _ := strconv.ParseInt(*etag, 10, 64)
-		_, err = e.client.Txn(ctx).
-			If(clientv3.Compare(clientv3.ModRevision(key), "=", etag)).
-			Then(clientv3.OpDelete(key)).
-			Commit()
-	} else {
-		_, err = e.client.Delete(ctx, key)
-	}
-	if err != nil {
-		return fmt.Errorf("couldn't delete key %s: %w", key, err)
-	}
-	return nil
+	return e.multi(ctx, []state.TransactionalStateOperation{*req})
 }
 
-func (e *Etcd) doValidateEtag(key string, etag *string, concurrency string) error {
+func etagCompare(key string, etag *string, concurrency string, written map[string]bool) ([]clientv3.Cmp, error) {
 	hasEtag := etag != nil && *etag != ""
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if concurrency == state.FirstWrite && !hasEtag {
-		item, err := e.client.Get(ctx, key)
+	exists, inTxn := written[key]
+	switch {
+	case hasEtag:
+		rev, err := strconv.ParseInt(*etag, 10, 64)
 		if err != nil {
-			return fmt.Errorf("couldn't get key %s: %w", key, err)
-		} else if item != nil && len(item.Kvs) != 0 {
-			return state.NewETagError(state.ETagMismatch, errors.New("item already exists and no etag was passed"))
-		} else {
-			return nil
+			return nil, state.NewETagError(state.ETagInvalid, err)
 		}
-	} else if hasEtag {
-		item, err := e.client.Get(ctx, key)
-		if err != nil {
-			return fmt.Errorf("couldn't get key %s: %w", key, err)
+		if rev <= 0 {
+			return nil, state.NewETagError(state.ETagMismatch, fmt.Errorf("etag %s of key %s can't match a stored revision", *etag, key))
 		}
-		if item == nil || len(item.Kvs) == 0 {
-			return state.NewETagError(state.ETagMismatch, fmt.Errorf("state not exist or expired for key=%s", key))
+		if inTxn {
+			return nil, state.NewETagError(state.ETagMismatch, fmt.Errorf("key %s was already written in this transaction", key))
 		}
-		currentEtag := strconv.Itoa(int(item.Kvs[0].ModRevision))
-		if currentEtag != *etag {
-			return state.NewETagError(state.ETagMismatch, fmt.Errorf(
-				"state etag not match for key=%s: current=%s, expect=%s", key, currentEtag, *etag))
+		return []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", rev)}, nil
+	case concurrency == state.FirstWrite:
+		if inTxn {
+			if exists {
+				return nil, state.NewETagError(state.ETagMismatch, fmt.Errorf("key %s already exists and no etag was passed", key))
+			}
+			return nil, nil
 		}
+		return []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", 0)}, nil
+	default:
+		return nil, nil
 	}
-	return nil
 }
 
 func (e *Etcd) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := etcdConfig{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
 	return
 }
 
@@ -340,13 +269,28 @@ func (e *Etcd) MultiMaxSize() int {
 
 // Multi performs a transactional operation. succeeds only if all operations succeed, and fails if one or more operations fail.
 func (e *Etcd) Multi(ctx context.Context, request *state.TransactionalStateRequest) error {
-	if len(request.Operations) == 0 {
+	return e.multi(ctx, request.Operations)
+}
+
+type etcdOp struct {
+	key   string
+	value string
+	ttl   *int64
+	del   bool
+}
+
+func (e *Etcd) multi(ctx context.Context, operations []state.TransactionalStateOperation) error {
+	if len(operations) == 0 {
 		return nil
 	}
 
-	ops := make([]clientv3.Op, 0, len(request.Operations))
+	cmps := make([]clientv3.Cmp, 0, len(operations))
+	pending := make([]etcdOp, 0, len(operations))
+	// etcd rejects the same key twice in one txn, so only the last op per key is sent.
+	last := make(map[string]int, len(operations))
+	written := make(map[string]bool, len(operations))
 
-	for _, o := range request.Operations {
+	for _, o := range operations {
 		switch req := o.(type) {
 		case state.SetRequest:
 			ttlInSeconds, err := e.doSetValidateParameters(&req)
@@ -355,7 +299,7 @@ func (e *Etcd) Multi(ctx context.Context, request *state.TransactionalStateReque
 			}
 
 			keyWithPath := e.keyPrefixPath + "/" + req.Key
-			err = e.doValidateEtag(keyWithPath, req.ETag, req.Options.Concurrency)
+			guards, err := etagCompare(keyWithPath, req.ETag, req.Options.Concurrency, written)
 			if err != nil {
 				return err
 			}
@@ -364,58 +308,80 @@ func (e *Etcd) Multi(ctx context.Context, request *state.TransactionalStateReque
 			if err != nil {
 				return err
 			}
-			var cmp clientv3.Cmp
-			if req.HasETag() {
-				etag, _ := strconv.ParseInt(*req.ETag, 10, 64)
-				cmp = clientv3.Compare(clientv3.ModRevision(keyWithPath), "=", etag)
-			}
-			if ttlInSeconds != nil {
-				resp, err := e.client.Grant(ctx, *ttlInSeconds)
-				if err != nil {
-					return fmt.Errorf("couldn't grant lease %s: %w", keyWithPath, err)
-				}
-				put := clientv3.OpPut(keyWithPath, reqVal, clientv3.WithLease(resp.ID))
-				if req.HasETag() {
-					ops = append(ops, clientv3.OpTxn([]clientv3.Cmp{cmp}, []clientv3.Op{put}, nil))
-				} else {
-					ops = append(ops, clientv3.OpTxn(nil, []clientv3.Op{put}, nil))
-				}
-			} else {
-				put := clientv3.OpPut(keyWithPath, reqVal)
-				if req.HasETag() {
-					ops = append(ops, clientv3.OpTxn([]clientv3.Cmp{cmp}, []clientv3.Op{put}, nil))
-				} else {
-					ops = append(ops, clientv3.OpTxn(nil, []clientv3.Op{put}, nil))
-				}
-			}
+
+			cmps = append(cmps, guards...)
+			last[keyWithPath] = len(pending)
+			pending = append(pending, etcdOp{key: keyWithPath, value: reqVal, ttl: ttlInSeconds})
+			written[keyWithPath] = true
 		case state.DeleteRequest:
 			if err := state.CheckRequestOptions(req.Options); err != nil {
 				return err
 			}
 
 			keyWithPath := e.keyPrefixPath + "/" + req.Key
-			err := e.doValidateEtag(keyWithPath, req.ETag, req.Options.Concurrency)
+			guards, err := etagCompare(keyWithPath, req.ETag, req.Options.Concurrency, written)
 			if err != nil {
 				return err
 			}
 
-			del := clientv3.OpDelete(keyWithPath)
-			if req.HasETag() {
-				etag, _ := strconv.ParseInt(*req.ETag, 10, 64)
-				cmp := clientv3.Compare(clientv3.ModRevision(keyWithPath), "=", etag)
-				ops = append(ops, clientv3.OpTxn([]clientv3.Cmp{cmp}, []clientv3.Op{del}, nil))
-			} else {
-				ops = append(ops, clientv3.OpTxn(nil, []clientv3.Op{del}, nil))
-			}
+			cmps = append(cmps, guards...)
+			last[keyWithPath] = len(pending)
+			pending = append(pending, etcdOp{key: keyWithPath, del: true})
+			written[keyWithPath] = false
 		}
 	}
 
-	_, err := e.client.Txn(ctx).Then(ops...).Commit()
+	ops := make([]clientv3.Op, 0, len(last))
+	leases := make(map[int64]clientv3.LeaseID)
+	for i, op := range pending {
+		if last[op.key] != i {
+			continue
+		}
+		if op.del {
+			ops = append(ops, clientv3.OpDelete(op.key))
+			continue
+		}
+		var opts []clientv3.OpOption
+		if op.ttl != nil {
+			id, ok := leases[*op.ttl]
+			if !ok {
+				resp, err := e.client.Grant(ctx, *op.ttl)
+				if err != nil {
+					e.revokeLeases(ctx, leases)
+					return fmt.Errorf("couldn't grant lease %s: %w", op.key, err)
+				}
+				id = resp.ID
+				leases[*op.ttl] = id
+			}
+			opts = append(opts, clientv3.WithLease(id))
+		}
+		ops = append(ops, clientv3.OpPut(op.key, op.value, opts...))
+	}
+
+	resp, err := e.client.Txn(ctx).If(cmps...).Then(ops...).Commit()
 	if err != nil {
-		return err
+		// The txn may still have applied, and revoking would delete the keys it wrote.
+		return fmt.Errorf("couldn't commit transaction: %w", err)
+	}
+	if !resp.Succeeded {
+		e.revokeLeases(ctx, leases)
+		return state.NewETagError(state.ETagMismatch, errors.New("etag mismatch or key state changed"))
 	}
 
 	return nil
+}
+
+func (e *Etcd) revokeLeases(ctx context.Context, leases map[int64]clientv3.LeaseID) {
+	if len(leases) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for _, id := range leases {
+		if _, err := e.client.Revoke(ctx, id); err != nil {
+			e.logger.Warnf("couldn't revoke unused lease %x: %v", id, err)
+		}
+	}
 }
 
 func NewTLSConfig(clientCert, clientKey, caCert string) (*tls.Config, error) {
@@ -447,4 +413,219 @@ func NewTLSConfig(clientCert, clientKey, caCert string) (*tls.Config, error) {
 	}
 
 	return config, nil
+}
+
+func (e *Etcd) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	if len(req.Pattern) == 0 {
+		return nil, state.ErrKeysLikeEmptyPattern
+	}
+
+	userPrefix := likeLiteralPrefix(req.Pattern)
+	etcdPrefix := strings.TrimSuffix(e.keyPrefixPath, "/") + "/" + userPrefix
+	base := strings.TrimSuffix(e.keyPrefixPath, "/") + "/"
+
+	// Continue token format: <snapshotRev>:<lastCreateRev>
+	var snapRev, afterCreate int64
+	if tok := req.ContinuationToken; tok != nil && *tok != "" {
+		parts := strings.SplitN(*tok, ":", 2)
+		if len(parts) != 2 {
+			return nil, errors.New("invalid continue token")
+		}
+		var err error
+		if snapRev, err = strconv.ParseInt(parts[0], 10, 64); err != nil {
+			return nil, fmt.Errorf("invalid continue token: %w", err)
+		}
+		if afterCreate, err = strconv.ParseInt(parts[1], 10, 64); err != nil {
+			return nil, fmt.Errorf("invalid continue token: %w", err)
+		}
+	}
+
+	// Page size handling
+	want := 0     // 0 = unlimited
+	fetch := 1024 // initial server-side limit
+	if req.PageSize != nil && *req.PageSize > 0 {
+		want = int(*req.PageSize)
+		fetch = int(*req.PageSize) * 4 // over-fetch to reduce round-trips
+	}
+
+	keys := make([]string, 0, 1024)
+	var lastCreate int64
+
+	for {
+		opts := []clientv3.OpOption{
+			clientv3.WithPrefix(),
+			clientv3.WithSort(clientv3.SortByCreateRevision, clientv3.SortAscend),
+			clientv3.WithLimit(int64(fetch)),
+			clientv3.WithKeysOnly(),
+		}
+		if snapRev > 0 {
+			opts = append(opts, clientv3.WithRev(snapRev))
+		}
+
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := e.client.Get(cctx, etcdPrefix, opts...)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if snapRev == 0 {
+			// Freeze snapshot to be stable across internal retries
+			snapRev = resp.Header.Revision
+		}
+
+		// Track the max CreateRevision we saw in THIS batch, regardless of LIKE match,
+		// so we can advance the cursor and not re-scan the same window.
+		maxSeenCreate := afterCreate
+
+		for _, kv := range resp.Kvs {
+			if kv.CreateRevision > maxSeenCreate {
+				maxSeenCreate = kv.CreateRevision
+			}
+
+			// Extract user key
+			fullKey := string(kv.Key)
+			if !strings.HasPrefix(fullKey, base) {
+				continue
+			}
+			userKey := fullKey[len(base):]
+
+			// Skip anything at or before our current cursor
+			if kv.CreateRevision <= afterCreate {
+				continue
+			}
+
+			// LIKE filter
+			if !likeMatch(userKey, req.Pattern) {
+				continue
+			}
+
+			keys = append(keys, userKey)
+			lastCreate = kv.CreateRevision
+
+			// If we have a page size and it's filled, return with next token
+			if want > 0 && len(keys) >= want {
+				tok := fmt.Sprintf("%d:%d", snapRev, lastCreate)
+				return &state.KeysLikeResponse{
+					Keys:              keys,
+					ContinuationToken: &tok,
+				}, nil
+			}
+		}
+
+		// Advance the creation-revision cursor so next loop does NOT re-scan same items
+		afterCreate = maxSeenCreate
+
+		// If server returned fewer than we asked for, we're at end-of-range at this snapshot
+		if int64(len(resp.Kvs)) < int64(fetch) {
+			return &state.KeysLikeResponse{
+				Keys:              keys,
+				ContinuationToken: nil,
+			}, nil
+		}
+
+		// Otherwise, keep going until page fills or range ends.
+		// (We can keep fetch constant; doubling is optional. Keep a safety cap.)
+		if fetch < 8192 {
+			fetch *= 2
+		} else if want == 0 {
+			// Unlimited page but we've hit our internal cap; return what we have
+			return &state.KeysLikeResponse{Keys: keys}, nil
+		}
+	}
+}
+
+// likeLiteralPrefix returns the literal prefix before the first unescaped % or _.
+func likeLiteralPrefix(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		switch c {
+		case '\\':
+			if i+1 < len(p) {
+				b.WriteByte(p[i+1])
+				i++
+			} else {
+				// Trailing backslash: treat it literally.
+				b.WriteByte('\\')
+			}
+		case '%', '_':
+			return b.String()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// likeMatch implements SQL LIKE for ASCII with % (any) and _ (single char).
+// Backslash escapes %, _, and \ (as used in the conformance tests).
+func likeMatch(s, p string) bool {
+	i, j := 0, 0
+	star := -1 // position of last % in pattern
+	match := 0 // index in s where we started to match after last %
+	for i < len(s) {
+		if j < len(p) {
+			switch p[j] {
+			case '\\':
+				// Escape next char, must match literally
+				if j+1 >= len(p) {
+					// dangling escape => treat as literal '\'
+					if s[i] != '\\' {
+						goto backtrack
+					}
+					i++
+					j++
+					continue
+				}
+				j++
+				if s[i] == p[j] {
+					i++
+					j++
+					continue
+				}
+				goto backtrack
+			case '_':
+				// Match any single char
+				i++
+				j++
+				continue
+			case '%':
+				// Remember position of % and try to match zero chars first
+				star = j
+				match = i
+				j++
+				continue
+			default:
+				if s[i] == p[j] {
+					i++
+					j++
+					continue
+				}
+			}
+		}
+	backtrack:
+		if star != -1 {
+			// Backtrack: extend % to cover one more char
+			j = star + 1
+			match++
+			i = match
+			continue
+		}
+		return false
+	}
+	// Consume trailing % (and escaped sequences like "\%" are not %)
+	for j < len(p) {
+		if p[j] == '%' {
+			j++
+			continue
+		}
+		if p[j] == '\\' {
+			// Escaped literal remains unmatched since s ended
+			// If there's a char after '\', it cannot match empty
+			return false
+		}
+		// Any other char (including '_') cannot match empty
+		return false
+	}
+	return true
 }

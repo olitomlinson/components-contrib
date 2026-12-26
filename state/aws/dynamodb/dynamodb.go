@@ -49,7 +49,7 @@ type StateStore struct {
 	ttlAttributeName string
 	partitionKey     string
 
-	dynamodbClient *dynamodb.Client
+	dynamodbClient awsCommon.DynamoDBClient
 }
 
 type dynamoDBMetadata struct {
@@ -64,6 +64,14 @@ type dynamoDBMetadata struct {
 	Table            string `json:"table"`
 	TTLAttributeName string `json:"ttlAttributeName"`
 	PartitionKey     string `json:"partitionKey"`
+}
+
+type putData struct {
+	ConditionExpression       *string
+	ExpressionAttributeNames  map[string]string
+	ExpressionAttributeValues map[string]types.AttributeValue
+	Item                      map[string]types.AttributeValue
+	TableName                 *string
 }
 
 const (
@@ -81,8 +89,13 @@ func NewDynamoDBStateStore(logger logger.Logger) state.Store {
 	return s
 }
 
-// Init does metadata and connection parsing.
+// Init does metadata and connection parsing
 func (d *StateStore) Init(ctx context.Context, metadata state.Metadata) error {
+	return d.InitWithOptions(ctx, metadata)
+}
+
+// InitWithOptions does metadata and connection parsing and extra aws options
+func (d *StateStore) InitWithOptions(ctx context.Context, metadata state.Metadata, opts ...awsCommon.ConfigOption) error {
 	meta, err := d.getDynamoDBMetadata(metadata)
 	if err != nil {
 		return err
@@ -100,13 +113,14 @@ func (d *StateStore) Init(ctx context.Context, metadata state.Metadata) error {
 		SessionToken: meta.SessionToken,
 	}
 
-	awsConfig, err := awsCommon.NewConfig(ctx, configOpts)
-	if err != nil {
-		return err
+	if d.dynamodbClient == nil {
+		awsConfig, err := awsCommon.NewConfig(ctx, configOpts, opts...)
+		if err != nil {
+			return err
+		}
+
+		d.dynamodbClient = dynamodb.NewFromConfig(awsConfig)
 	}
-
-	d.dynamodbClient = dynamodb.NewFromConfig(awsConfig)
-
 	d.table = meta.Table
 	d.ttlAttributeName = meta.TTLAttributeName
 	d.partitionKey = meta.PartitionKey
@@ -171,9 +185,9 @@ func (d *StateStore) Get(ctx context.Context, req *state.GetRequest) (*state.Get
 		return &state.GetResponse{}, nil
 	}
 
-	var output string
-	if err = attributevalue.Unmarshal(result.Item["value"], &output); err != nil {
-		return nil, err
+	data, err := unmarshalValue(result.Item["value"])
+	if err != nil {
+		return nil, fmt.Errorf("dynamodb error: failed to unmarshal value for key %s: %w", req.Key, err)
 	}
 
 	var metadata map[string]string
@@ -194,7 +208,7 @@ func (d *StateStore) Get(ctx context.Context, req *state.GetRequest) (*state.Get
 	}
 
 	resp := &state.GetResponse{
-		Data:     []byte(output),
+		Data:     data,
 		Metadata: metadata,
 	}
 
@@ -212,30 +226,13 @@ func (d *StateStore) Get(ctx context.Context, req *state.GetRequest) (*state.Get
 
 // Set saves a dynamoDB item.
 func (d *StateStore) Set(ctx context.Context, req *state.SetRequest) error {
-	item, err := d.getItemFromReq(req)
+	pd, err := d.createPutData(req)
 	if err != nil {
 		return err
 	}
 
-	input := &dynamodb.PutItemInput{
-		Item:      item,
-		TableName: &d.table,
-	}
-
-	if req.HasETag() {
-		condExpr := "etag = :etag"
-		input.ConditionExpression = &condExpr
-		exprAttrValues := make(map[string]types.AttributeValue)
-		exprAttrValues[":etag"] = &types.AttributeValueMemberS{
-			Value: *req.ETag,
-		}
-		input.ExpressionAttributeValues = exprAttrValues
-	} else if req.Options.Concurrency == state.FirstWrite {
-		condExpr := "attribute_not_exists(etag)"
-		input.ConditionExpression = &condExpr
-	}
-	_, err = d.dynamodbClient.PutItem(ctx, input)
-	if err != nil && req.HasETag() {
+	_, err = d.dynamodbClient.PutItem(ctx, pd.ToPutItemInput())
+	if err != nil && (req.HasETag() || req.Options.Concurrency == state.FirstWrite) {
 		var cErr *types.ConditionalCheckFailedException
 		switch {
 		case errors.As(err, &cErr):
@@ -258,13 +255,10 @@ func (d *StateStore) Delete(ctx context.Context, req *state.DeleteRequest) error
 	}
 
 	if req.HasETag() {
-		condExpr := "etag = :etag"
-		input.ConditionExpression = &condExpr
-		exprAttrValues := make(map[string]types.AttributeValue)
-		exprAttrValues[":etag"] = &types.AttributeValueMemberS{
-			Value: *req.ETag,
-		}
-		input.ExpressionAttributeValues = exprAttrValues
+		cond := d.etagCondition(*req.ETag)
+		input.ConditionExpression = &cond.expr
+		input.ExpressionAttributeNames = cond.names
+		input.ExpressionAttributeValues = cond.values
 	}
 	_, err := d.dynamodbClient.DeleteItem(ctx, input)
 	if err != nil {
@@ -280,7 +274,7 @@ func (d *StateStore) Delete(ctx context.Context, req *state.DeleteRequest) error
 
 func (d *StateStore) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := dynamoDBMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
 	return
 }
 
@@ -298,9 +292,104 @@ func (d *StateStore) getDynamoDBMetadata(meta state.Metadata) (*dynamoDBMetadata
 	return &m, err
 }
 
-// getItemFromReq converts a dapr state.SetRequest into an dynamodb item
-func (d *StateStore) getItemFromReq(req *state.SetRequest) (map[string]types.AttributeValue, error) {
-	value, err := d.marshalToString(req.Value)
+type condition struct {
+	expr   string
+	names  map[string]string
+	values map[string]types.AttributeValue
+}
+
+// DynamoDB deletes expired items lazily, so an expired item must not match.
+func (d *StateStore) etagCondition(etag string) *condition {
+	c := &condition{
+		expr: "etag = :etag",
+		values: map[string]types.AttributeValue{
+			":etag": &types.AttributeValueMemberS{Value: etag},
+		},
+	}
+	if d.ttlAttributeName != "" {
+		c.expr += " AND (attribute_not_exists(#ttl) OR #ttl > :now)"
+		c.names = map[string]string{"#ttl": d.ttlAttributeName}
+		c.values[":now"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(time.Now().Unix(), 10)}
+	}
+	return c
+}
+
+// DynamoDB deletes expired items lazily, so an expired item counts as missing.
+func (d *StateStore) firstWriteCondition() *condition {
+	c := &condition{expr: "attribute_not_exists(etag)"}
+	if d.ttlAttributeName != "" {
+		c.expr += " OR #ttl <= :now"
+		c.names = map[string]string{"#ttl": d.ttlAttributeName}
+		c.values = map[string]types.AttributeValue{
+			":now": &types.AttributeValueMemberN{Value: strconv.FormatInt(time.Now().Unix(), 10)},
+		}
+	}
+	return c
+}
+
+func (d *StateStore) setCondition(req *state.SetRequest) *condition {
+	switch {
+	case req.HasETag():
+		return d.etagCondition(*req.ETag)
+	case req.Options.Concurrency == state.FirstWrite:
+		return d.firstWriteCondition()
+	default:
+		return nil
+	}
+}
+
+func (p putData) withCondition(c *condition) putData {
+	if c == nil {
+		p.ConditionExpression = nil
+		p.ExpressionAttributeNames = nil
+		p.ExpressionAttributeValues = nil
+		return p
+	}
+	p.ConditionExpression = &c.expr
+	p.ExpressionAttributeNames = c.names
+	p.ExpressionAttributeValues = c.values
+	return p
+}
+
+// createPutData creates a DynamoDB put request data from a SetRequest.
+func (d *StateStore) createPutData(req *state.SetRequest) (putData, error) {
+	item, err := d.createItem(req)
+	if err != nil {
+		return putData{}, err
+	}
+
+	pd := putData{
+		Item:      item,
+		TableName: ptr.Of(d.table),
+	}
+	pd = pd.withCondition(d.setCondition(req))
+
+	return pd, nil
+}
+
+func (d putData) ToPutItemInput() *dynamodb.PutItemInput {
+	return &dynamodb.PutItemInput{
+		ConditionExpression:       d.ConditionExpression,
+		ExpressionAttributeNames:  d.ExpressionAttributeNames,
+		ExpressionAttributeValues: d.ExpressionAttributeValues,
+		Item:                      d.Item,
+		TableName:                 d.TableName,
+	}
+}
+
+func (d putData) ToPut() *types.Put {
+	return &types.Put{
+		ConditionExpression:       d.ConditionExpression,
+		ExpressionAttributeNames:  d.ExpressionAttributeNames,
+		ExpressionAttributeValues: d.ExpressionAttributeValues,
+		Item:                      d.Item,
+		TableName:                 d.TableName,
+	}
+}
+
+// createItem creates a DynamoDB item from a SetRequest.
+func (d *StateStore) createItem(req *state.SetRequest) (map[string]types.AttributeValue, error) {
+	value, err := marshalValue(req.Value)
 	if err != nil {
 		return nil, fmt.Errorf("dynamodb error: failed to marshal value for key %s: %w", req.Key, err)
 	}
@@ -319,9 +408,7 @@ func (d *StateStore) getItemFromReq(req *state.SetRequest) (map[string]types.Att
 		d.partitionKey: &types.AttributeValueMemberS{
 			Value: req.Key,
 		},
-		"value": &types.AttributeValueMemberS{
-			Value: value,
-		},
+		"value": value,
 		"etag": &types.AttributeValueMemberS{
 			Value: strconv.FormatUint(newEtag, 16),
 		},
@@ -346,12 +433,35 @@ func getRand64() (uint64, error) {
 	return binary.LittleEndian.Uint64(randBuf), nil
 }
 
-func (d *StateStore) marshalToString(v interface{}) (string, error) {
-	if buf, ok := v.([]byte); ok {
-		return string(buf), nil
+func marshalValue(v interface{}) (types.AttributeValue, error) {
+	if bt, ok := v.([]byte); ok {
+		return &types.AttributeValueMemberB{Value: bt}, nil
 	}
 
-	return jsoniterator.ConfigFastest.MarshalToString(v)
+	str, err := jsoniterator.ConfigFastest.MarshalToString(v)
+	if err != nil {
+		return nil, err
+	}
+
+	return &types.AttributeValueMemberS{Value: str}, nil
+}
+
+func unmarshalValue(value types.AttributeValue) ([]byte, error) {
+	if value == nil {
+		return []byte(nil), nil
+	}
+
+	var bytes []byte
+	if err := attributevalue.Unmarshal(value, &bytes); err == nil {
+		return bytes, nil
+	}
+
+	var str string
+	if err := attributevalue.Unmarshal(value, &str); err == nil {
+		return []byte(str), nil
+	}
+
+	return nil, fmt.Errorf("unsupported attribute value type %T", value)
 }
 
 // Parse and process ttlInSeconds.
@@ -386,45 +496,53 @@ func (d *StateStore) Multi(ctx context.Context, request *state.TransactionalStat
 		return nil
 	}
 
+	// DynamoDB rejects two ops on one item, so send the last op with the first op's guard.
+	last := map[string]int{}
+	guards := map[string]*condition{}
+	for i, o := range request.Operations {
+		key := o.GetKey()
+		prev, seen := last[key]
+		last[key] = i
+
+		var conflict bool
+		switch req := o.(type) {
+		case state.SetRequest:
+			_, prevSet := request.Operations[prev].(state.SetRequest)
+			conflict = req.HasETag() || (prevSet && req.Options.Concurrency == state.FirstWrite)
+			if !seen {
+				guards[key] = d.setCondition(&req)
+			}
+		case state.DeleteRequest:
+			conflict = req.HasETag()
+			if !seen && conflict {
+				guards[key] = d.etagCondition(*req.ETag)
+			}
+		}
+
+		if seen && conflict {
+			return state.NewETagError(state.ETagMismatch, fmt.Errorf("key %s was already written earlier in the transaction", key))
+		}
+	}
+
 	twinput := &dynamodb.TransactWriteItemsInput{
-		TransactItems: make([]types.TransactWriteItem, 0, opns),
+		TransactItems: make([]types.TransactWriteItem, 0, len(last)),
 	}
-
-	// Note: The following is a DynamoDB logic to avoid errors like following,
-	// which happen when the same key is used in multiple operations within a Transaction:
-	//
-	//    ValidationException: Transaction request cannot include multiple operations on one item
-	//
-	// Dedup ops where the last operation with a matching Key takes precedence
-	txs := map[string]int{}
 	for i, o := range request.Operations {
-		txs[o.GetKey()] = i
-	}
-
-	for i, o := range request.Operations {
-		// skip operations removed in simulated set
-		if txs[o.GetKey()] != i {
+		key := o.GetKey()
+		if last[key] != i {
 			continue
 		}
 
+		guard := guards[key]
 		twi := types.TransactWriteItem{}
 		switch req := o.(type) {
 		case state.SetRequest:
-			value, err := d.marshalToString(req.Value)
+			pd, err := d.createPutData(&req)
 			if err != nil {
 				return fmt.Errorf("dynamodb error: failed to marshal value for key %s: %w", req.Key, err)
 			}
-			twi.Put = &types.Put{
-				TableName: ptr.Of(d.table),
-				Item: map[string]types.AttributeValue{
-					d.partitionKey: &types.AttributeValueMemberS{
-						Value: req.Key,
-					},
-					"value": &types.AttributeValueMemberS{
-						Value: value,
-					},
-				},
-			}
+			pd = pd.withCondition(guard)
+			twi.Put = pd.ToPut()
 
 		case state.DeleteRequest:
 			twi.Delete = &types.Delete{
@@ -435,10 +553,24 @@ func (d *StateStore) Multi(ctx context.Context, request *state.TransactionalStat
 					},
 				},
 			}
+			if guard != nil {
+				twi.Delete.ConditionExpression = &guard.expr
+				twi.Delete.ExpressionAttributeNames = guard.names
+				twi.Delete.ExpressionAttributeValues = guard.values
+			}
 		}
 		twinput.TransactItems = append(twinput.TransactItems, twi)
 	}
+
 	_, err := d.dynamodbClient.TransactWriteItems(ctx, twinput)
+	var cErr *types.TransactionCanceledException
+	if errors.As(err, &cErr) {
+		for _, r := range cErr.CancellationReasons {
+			if r.Code != nil && *r.Code == "ConditionalCheckFailed" {
+				return state.NewETagError(state.ETagMismatch, err)
+			}
+		}
+	}
 
 	return err
 }

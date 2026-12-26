@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/chebyrash/promise"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -34,12 +34,12 @@ import (
 func TestPubKeyCacheGetKey(t *testing.T) {
 	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	testKey, err := jwk.FromRaw(pk.PublicKey)
+	testKey, err := jwk.Import(pk.PublicKey)
 	require.NoError(t, err)
 
 	pk2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	testKey2, err := jwk.FromRaw(pk2.PublicKey)
+	testKey2, err := jwk.Import(pk2.PublicKey)
 	require.NoError(t, err)
 
 	t.Run("existing key should return key", func(t *testing.T) {
@@ -211,14 +211,6 @@ func TestPubKeyCacheGetKey(t *testing.T) {
 					return cache.pubKeys["key"].ctx.Size() == 2
 				}, time.Second*5, time.Millisecond)
 
-				t.Cleanup(func() {
-					select {
-					case <-getKeyReturned:
-					case <-time.After(1 * time.Second):
-						assert.Fail(t, "expected GetKey to return from cancelled context in time")
-					}
-				})
-
 				assert.Equal(t, "key", i)
 				cancel1(assert.AnError)
 				select {
@@ -240,6 +232,16 @@ func TestPubKeyCacheGetKey(t *testing.T) {
 		result, err := cache.GetKey(ctx1, "key")
 		assert.Equal(t, context.Canceled, err)
 		assert.Nil(t, result)
+
+		// Wait for the background goroutine to finish before the test
+		// returns, otherwise t.Context() (used by ctx2) gets cancelled
+		// when the test function exits, causing a race where ctx2's
+		// GetKey sees a cancelled context instead of the resolved value.
+		select {
+		case <-getKeyReturned:
+		case <-time.After(5 * time.Second):
+			assert.Fail(t, "expected GetKey to return from cancelled context in time")
+		}
 	})
 
 	t.Run("if all callers give cancelled contexts, the underlying context should also be cancelled", func(t *testing.T) {

@@ -27,7 +27,6 @@ import (
 	"github.com/dapr/kit/logger"
 )
 
-//nolint:gosec
 var (
 	clientCertPemMock = `-----BEGIN CERTIFICATE-----
 Y2xpZW50Q2VydA==
@@ -66,6 +65,195 @@ func getCompleteMetadata() map[string]string {
 		"heartbeatInterval":    "2s",
 		"sessionTimeout":       "30s",
 	}
+}
+
+func TestTransactionsMetadata(t *testing.T) {
+	k := getKafka()
+
+	t.Run("defaults: transactions disabled, isolation read_uncommitted", func(t *testing.T) {
+		meta, err := k.getKafkaMetadata(getBaseMetadata())
+		require.NoError(t, err)
+		require.False(t, meta.ProducerTransactionsEnabled)
+		require.Equal(t, sarama.ReadUncommitted, meta.internalConsumerIsolationLevel)
+	})
+
+	t.Run("producerTransactionsEnabled accepted with default acks and retries", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerTransactionsEnabled"] = "true"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.True(t, meta.ProducerTransactionsEnabled)
+	})
+
+	t.Run("transactions require producerRequiredAcks all", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerTransactionsEnabled"] = "true"
+		m["producerRequiredAcks"] = "local"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "producerRequiredAcks")
+	})
+
+	t.Run("transactions require producerRetryMax >= 1", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerTransactionsEnabled"] = "true"
+		m["producerRetryMax"] = "0"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "producerRetryMax")
+	})
+
+	t.Run("transactions require kafka version >= 0.11", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerTransactionsEnabled"] = "true"
+		m["version"] = "0.10.2.0"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "0.11")
+	})
+
+	t.Run("transactionalIdPrefix decoded", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["transactionalIdPrefix"] = "my-app"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, "my-app", meta.TransactionalIDPrefix)
+	})
+
+	t.Run("consumerIsolationLevel read_committed accepted", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerIsolationLevel"] = "read_committed"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, sarama.ReadCommitted, meta.internalConsumerIsolationLevel)
+	})
+
+	t.Run("consumerIsolationLevel is case-insensitive", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerIsolationLevel"] = "READ_COMMITTED"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, sarama.ReadCommitted, meta.internalConsumerIsolationLevel)
+	})
+
+	t.Run("read_committed requires kafka version >= 0.11", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerIsolationLevel"] = "read_committed"
+		m["version"] = "0.10.2.0"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "0.11")
+	})
+
+	t.Run("invalid consumerIsolationLevel returns error", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerIsolationLevel"] = "read_repeatable"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "consumerIsolationLevel")
+	})
+
+	t.Run("consumerTransactionsEnabled accepted at version 2.5", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		m["version"] = "2.5.0"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.True(t, meta.ConsumerTransactionsEnabled)
+	})
+
+	t.Run("consumer transactions require kafka version >= 2.5", func(t *testing.T) {
+		// The component's default version is 2.0, below the KIP-447 floor: the
+		// member ID and generation sarama needs for group fencing only go on
+		// the wire from 2.5, so an unset version must be rejected rather than
+		// silently losing the fencing.
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "2.5")
+
+		m["version"] = "2.4.0"
+		_, err = k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "2.5")
+	})
+
+	t.Run("producer transactions still accepted below 2.5", func(t *testing.T) {
+		// Producer-only transactions and read_committed do not depend on
+		// KIP-447, so they keep the 0.11 floor.
+		m := getBaseMetadata()
+		m["producerTransactionsEnabled"] = "true"
+		m["version"] = "0.11.0.0"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.True(t, meta.ProducerTransactionsEnabled)
+	})
+
+	t.Run("consumer transactions require producerRequiredAcks all", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		m["version"] = "2.5.0"
+		m["producerRequiredAcks"] = "local"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "producerRequiredAcks")
+	})
+
+	t.Run("consumer transactions require a consumer group", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		m["version"] = "2.5.0"
+		delete(m, "consumerGroup")
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "consumer group")
+	})
+
+	t.Run("consumer transactions imply read_committed", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		m["version"] = "2.5.0"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, sarama.ReadCommitted, meta.internalConsumerIsolationLevel)
+	})
+
+	t.Run("consumer transactions accept explicit read_committed", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		m["version"] = "2.5.0"
+		m["consumerIsolationLevel"] = "read_committed"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, sarama.ReadCommitted, meta.internalConsumerIsolationLevel)
+	})
+
+	t.Run("consumer transactions reject explicit read_uncommitted", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["consumerTransactionsEnabled"] = "true"
+		m["version"] = "2.5.0"
+		m["consumerIsolationLevel"] = "read_uncommitted"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "consumerIsolationLevel")
+	})
+
+	t.Run("transactionTimeout decoded", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["transactionTimeout"] = "90s"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, 90*time.Second, meta.TransactionTimeout)
+	})
+
+	t.Run("negative transactionTimeout returns error", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["transactionTimeout"] = "-5s"
+		_, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "transactionTimeout")
+	})
 }
 
 func TestParseMetadata(t *testing.T) {
@@ -216,7 +404,7 @@ func TestMissingSaslValuesOnUpgrade(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("kafka error: missing SASL Username for authType '%s'", passwordAuthType), err.Error())
 }
 
-func TestMissingOidcValues(t *testing.T) {
+func TestMissingOidcClientSecretValues(t *testing.T) {
 	k := getKafka()
 	m := map[string]string{"brokers": "akfak.com:9092", "authType": oidcAuthType}
 	meta, err := k.getKafkaMetadata(m)
@@ -241,6 +429,43 @@ func TestMissingOidcValues(t *testing.T) {
 	meta, err = k.getKafkaMetadata(m)
 	require.NoError(t, err)
 	require.Contains(t, meta.internalOidcScopes, "openid")
+}
+
+func TestMissingOidcPrivateKeyJwtValues(t *testing.T) {
+	k := getKafka()
+	m := map[string]string{"brokers": "akfak.com:9092", "authType": oidcPrivateKeyJWTAuthType}
+	meta, err := k.getKafkaMetadata(m)
+	require.Error(t, err)
+	require.Nil(t, meta)
+	require.Equal(t, "kafka error: missing OIDC Token Endpoint for authType 'oidc_private_key_jwt'", err.Error())
+
+	m["oidcTokenEndpoint"] = "https://sassa.fra/"
+	meta, err = k.getKafkaMetadata(m)
+	require.Error(t, err)
+	require.Nil(t, meta)
+	require.Equal(t, "kafka error: missing OIDC Client ID for authType 'oidc_private_key_jwt'", err.Error())
+
+	m["oidcClientID"] = "sassafras"
+	meta, err = k.getKafkaMetadata(m)
+	require.Error(t, err)
+	require.Nil(t, meta)
+	require.Equal(t, "kafka error: missing OIDC Client Assertion Cert for authType 'oidc_private_key_jwt'", err.Error())
+
+	m["oidcClientAssertionCert"] = "sassapass"
+	meta, err = k.getKafkaMetadata(m)
+	require.Error(t, err)
+	require.Nil(t, meta)
+	require.Equal(t, "kafka error: missing OIDC Client Assertion Key for authType 'oidc_private_key_jwt'", err.Error())
+
+	m["oidcClientAssertionKey"] = "sassapass"
+	meta, err = k.getKafkaMetadata(m)
+	require.NoError(t, err)
+	require.Contains(t, meta.internalOidcScopes, "openid")
+
+	m["oidcKid"] = "1234567890"
+	meta, err = k.getKafkaMetadata(m)
+	require.NoError(t, err)
+	require.Equal(t, "1234567890", meta.OidcKid)
 }
 
 func TestPresentSaslValues(t *testing.T) {
@@ -679,5 +904,175 @@ func TestGetEventMetadata(t *testing.T) {
 		require.Len(t, act, 5)
 		require.NotContains(t, act, "valueSchemaType")
 		require.NotContains(t, act, "rawPayload")
+	})
+}
+
+// Net timeout tunables
+
+func TestMetadataNetTimeouts(t *testing.T) {
+	k := getKafka()
+
+	t.Run("default net timeouts preserve Sarama built-in values", func(t *testing.T) {
+		m := getBaseMetadata()
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, defaultDialTimeout, meta.DialTimeout)
+		require.Equal(t, defaultReadTimeout, meta.ReadTimeout)
+		require.Equal(t, defaultWriteTimeout, meta.WriteTimeout)
+		require.Equal(t, defaultMetadataTimeout, meta.MetadataTimeout)
+	})
+
+	t.Run("explicit net timeouts are applied", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["dialTimeout"] = "5s"
+		m["readTimeout"] = "10s"
+		m["writeTimeout"] = "15s"
+		m["metadataTimeout"] = "20s"
+
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, 5*time.Second, meta.DialTimeout)
+		require.Equal(t, 10*time.Second, meta.ReadTimeout)
+		require.Equal(t, 15*time.Second, meta.WriteTimeout)
+		require.Equal(t, 20*time.Second, meta.MetadataTimeout)
+	})
+
+	t.Run("invalid (zero/negative) net timeouts fall back to defaults", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["dialTimeout"] = "-5s"
+		m["readTimeout"] = "0s"
+		m["writeTimeout"] = "-1s"
+
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, defaultDialTimeout, meta.DialTimeout)
+		require.Equal(t, defaultReadTimeout, meta.ReadTimeout)
+		require.Equal(t, defaultWriteTimeout, meta.WriteTimeout)
+	})
+}
+
+// Producer tunables
+
+func TestMetadataProducerRequiredAcks(t *testing.T) {
+	k := getKafka()
+
+	tests := []struct {
+		name        string
+		input       string
+		expected    sarama.RequiredAcks
+		expectError bool
+	}{
+		{
+			name:     "default (empty) maps to WaitForAll",
+			input:    "",
+			expected: sarama.WaitForAll,
+		},
+		{
+			name:     "all maps to WaitForAll",
+			input:    "all",
+			expected: sarama.WaitForAll,
+		},
+		{
+			name:     "ALL (uppercase) maps to WaitForAll",
+			input:    "ALL",
+			expected: sarama.WaitForAll,
+		},
+		{
+			name:     "local maps to WaitForLocal",
+			input:    "local",
+			expected: sarama.WaitForLocal,
+		},
+		{
+			name:     "none maps to NoResponse",
+			input:    "none",
+			expected: sarama.NoResponse,
+		},
+		{
+			name:        "invalid value returns error",
+			input:       "quorum",
+			expectError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := getBaseMetadata()
+			if tc.input != "" {
+				m["producerRequiredAcks"] = tc.input
+			}
+			meta, err := k.getKafkaMetadata(m)
+			if tc.expectError {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "producerRequiredAcks")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, meta.internalProducerRequiredAcks)
+		})
+	}
+}
+
+func TestMetadataEnableAvroDecimalSpecCompliantEncoding(t *testing.T) {
+	k := getKafka()
+
+	t.Run("default is false", func(t *testing.T) {
+		meta, err := k.getKafkaMetadata(getBaseMetadata())
+		require.NoError(t, err)
+		require.False(t, meta.EnableAvroDecimalSpecCompliantEncoding)
+	})
+
+	t.Run("explicit true is accepted", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["enableAvroDecimalSpecCompliantEncoding"] = "true"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.True(t, meta.EnableAvroDecimalSpecCompliantEncoding)
+	})
+
+	t.Run("explicit false is accepted", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["enableAvroDecimalSpecCompliantEncoding"] = "false"
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.False(t, meta.EnableAvroDecimalSpecCompliantEncoding)
+	})
+}
+
+func TestMetadataProducerRetryMax(t *testing.T) {
+	k := getKafka()
+
+	t.Run("default producerRetryMax is 5", func(t *testing.T) {
+		m := getBaseMetadata()
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, defaultProducerRetryMax, meta.ProducerRetryMax)
+	})
+
+	t.Run("explicit producerRetryMax is accepted", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerRetryMax"] = "10"
+
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, 10, meta.ProducerRetryMax)
+	})
+
+	t.Run("zero producerRetryMax is valid", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerRetryMax"] = "0"
+
+		meta, err := k.getKafkaMetadata(m)
+		require.NoError(t, err)
+		require.Equal(t, 0, meta.ProducerRetryMax)
+	})
+
+	t.Run("negative producerRetryMax returns error", func(t *testing.T) {
+		m := getBaseMetadata()
+		m["producerRetryMax"] = "-1"
+
+		meta, err := k.getKafkaMetadata(m)
+		require.Error(t, err)
+		require.Nil(t, meta)
+		require.Contains(t, err.Error(), "producerRetryMax")
 	})
 }

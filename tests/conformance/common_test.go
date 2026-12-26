@@ -73,7 +73,7 @@ func TestLookUpEnv(t *testing.T) {
 	r := LookUpEnv("CONF_TEST_KEY")
 	assert.Equal(t, "testval", r)
 	r = LookUpEnv("CONF_TEST_NOT_THERE")
-	assert.Equal(t, "", r)
+	assert.Empty(t, r)
 }
 
 func TestConvertMetadataToProperties(t *testing.T) {
@@ -141,4 +141,6 @@ func TestConvertComponentNameToPath(t *testing.T) {
 	assert.Equal(t, "a/b/c", val)
 	val = convertComponentNameToPath("redis", "")
 	assert.Equal(t, "redis", val)
+	val = convertComponentNameToPath("aws-floci.secretsmanager", "")
+	assert.Equal(t, "aws-floci/secretsmanager", val)
 }

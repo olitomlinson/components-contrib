@@ -18,6 +18,7 @@ package postgresql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -99,6 +100,27 @@ func TestValidSetRequest(t *testing.T) {
 		// Assert
 		require.NoError(t, err)
 	})
+}
+
+func TestFirstWriteOnExistingKey(t *testing.T) {
+	m, _ := mockDatabase(t)
+	defer m.db.Close()
+
+	// The first-write upsert updates no row when the key already exists.
+	m.db.ExpectExec("INSERT INTO").
+		WithArgs("key", pgxmock.AnyArg(), false).
+		WillReturnResult(pgxmock.NewResult("INSERT", 0))
+
+	err := m.pg.Set(t.Context(), &state.SetRequest{
+		Key:     "key",
+		Value:   "value",
+		Options: state.SetStateOption{Concurrency: state.FirstWrite},
+	})
+
+	var etagErr *state.ETagError
+	require.ErrorAs(t, err, &etagErr)
+	require.Equal(t, state.ETagMismatch, etagErr.Kind())
+	require.NoError(t, m.db.ExpectationsWereMet())
 }
 
 func TestInvalidMultiSetRequestNoKey(t *testing.T) {
@@ -216,6 +238,25 @@ func TestMultiOperationOrder(t *testing.T) {
 
 	// Assert
 	require.NoError(t, err)
+}
+
+type fakeGC struct {
+	err error
+}
+
+func (f *fakeGC) CleanupExpired() error { return nil }
+func (f *fakeGC) Close() error          { return f.err }
+
+func TestClose_NoGC(t *testing.T) {
+	p := &PostgreSQL{}
+	require.NoError(t, p.Close())
+}
+
+func TestClose_WithGC(t *testing.T) {
+	expErr := errors.New("gc failure")
+	p := &PostgreSQL{gc: &fakeGC{err: expErr}}
+	err := p.Close()
+	require.Equal(t, expErr, err)
 }
 
 func createSetRequest() state.SetRequest {

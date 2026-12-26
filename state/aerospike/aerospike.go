@@ -34,9 +34,9 @@ import (
 )
 
 type aerospikeMetadata struct {
-	Hosts     string
-	Namespace string
-	Set       string // optional
+	Hosts     string `json:"hosts"`
+	Namespace string `json:"namespace"`
+	Set       string `json:"set"` // optional
 }
 
 var (
@@ -278,6 +278,6 @@ func convertETag(eTag string) (uint32, error) {
 
 func (aspike *Aerospike) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := aerospikeMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.StateStoreType)
 	return
 }

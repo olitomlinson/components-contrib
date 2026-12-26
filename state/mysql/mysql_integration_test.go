@@ -197,7 +197,7 @@ func TestMySQLIntegration(t *testing.T) {
 		key := randomKey()
 		response, outputObject := getItem(t, mys, key)
 		assert.Nil(t, response.Data)
-		assert.Equal(t, "", outputObject.Color)
+		assert.Empty(t, outputObject.Color)
 	})
 
 	t.Run("Get item with no key fails", func(t *testing.T) {
@@ -406,7 +406,9 @@ func TestMySQLIntegration(t *testing.T) {
 		}
 
 		err = mys.Set(t.Context(), setReq)
-		require.ErrorContains(t, err, "Duplicate entry")
+		var etagErr *state.ETagError
+		require.ErrorAs(t, err, &etagErr)
+		assert.Equal(t, state.ETagMismatch, etagErr.Kind())
 
 		// Insert with invalid etag should fail on existing keys
 		setReq = &state.SetRequest{
@@ -451,8 +453,8 @@ func TestMySQLIntegration(t *testing.T) {
 	t.Run("Multi with delete and set", func(t *testing.T) {
 		t.Parallel()
 
-		var operations []state.TransactionalStateOperation
-		var deleteRequests []state.DeleteRequest
+		operations := make([]state.TransactionalStateOperation, 0, 6)
+		deleteRequests := make([]state.DeleteRequest, 0, 3)
 		for range 3 {
 			req := state.DeleteRequest{Key: randomKey()}
 
@@ -467,7 +469,7 @@ func TestMySQLIntegration(t *testing.T) {
 		}
 
 		// Create the set requests
-		var setRequests []state.SetRequest
+		setRequests := make([]state.SetRequest, 0, 3)
 		for range 3 {
 			req := state.SetRequest{
 				Key:   randomKey(),
@@ -495,8 +497,8 @@ func TestMySQLIntegration(t *testing.T) {
 	t.Run("Multi with delete only", func(t *testing.T) {
 		t.Parallel()
 
-		var operations []state.TransactionalStateOperation
-		var deleteRequests []state.DeleteRequest
+		operations := make([]state.TransactionalStateOperation, 0, 3)
+		deleteRequests := make([]state.DeleteRequest, 0, 3)
 		for range 3 {
 			req := state.DeleteRequest{Key: randomKey()}
 
@@ -523,8 +525,8 @@ func TestMySQLIntegration(t *testing.T) {
 	t.Run("Multi with set only", func(t *testing.T) {
 		t.Parallel()
 
-		var operations []state.TransactionalStateOperation
-		var setRequests []state.SetRequest
+		operations := make([]state.TransactionalStateOperation, 0, 3)
+		setRequests := make([]state.SetRequest, 0, 3)
 		for range 3 {
 			req := state.SetRequest{
 				Key:   randomKey(),

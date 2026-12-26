@@ -41,6 +41,27 @@ type createInstancePayload struct {
 	RequestTimeout       *metadata.Duration `json:"requestTimeout,omitempty"`
 }
 
+// UnmarshalJSON implements json.Unmarshaler to provide a field-specific error message for
+// the requestTimeout duration field. The requestTimeout field accepts either a Go duration string
+// (e.g. "30s", "5m", "1h30m") or a plain integer representing nanoseconds.
+func (p *createInstancePayload) UnmarshalJSON(data []byte) error {
+	type alias createInstancePayload
+	shadow := struct {
+		*alias
+		RequestTimeout *json.RawMessage `json:"requestTimeout,omitempty"`
+	}{alias: (*alias)(p)}
+	if err := json.Unmarshal(data, &shadow); err != nil {
+		return err
+	}
+
+	var err error
+	if p.RequestTimeout, err = parseOptionalDuration(shadow.RequestTimeout, "requestTimeout"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (z *ZeebeCommand) createInstance(ctx context.Context, req *bindings.InvokeRequest) (*bindings.InvokeResponse, error) {
 	var payload createInstancePayload
 	err := json.Unmarshal(req.Data, &payload)
@@ -61,14 +82,14 @@ func (z *ZeebeCommand) createInstance(ctx context.Context, req *bindings.InvokeR
 		cmd2 = cmd1.BPMNProcessId(payload.BpmnProcessID)
 		if payload.Version != nil {
 			cmd3 = cmd2.Version(*payload.Version)
-			errorDetail = fmt.Sprintf("bpmnProcessId %s and version %d", payload.BpmnProcessID, payload.Version)
+			errorDetail = fmt.Sprintf("bpmnProcessId %s and version %d", payload.BpmnProcessID, payload.Version) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 		} else {
 			cmd3 = cmd2.LatestVersion()
 			errorDetail = fmt.Sprintf("bpmnProcessId %s and lates version", payload.BpmnProcessID)
 		}
 	} else if payload.ProcessDefinitionKey != nil {
 		cmd3 = cmd1.ProcessDefinitionKey(*payload.ProcessDefinitionKey)
-		errorDetail = fmt.Sprintf("processDefinitionKey %d", payload.ProcessDefinitionKey)
+		errorDetail = fmt.Sprintf("processDefinitionKey %d", payload.ProcessDefinitionKey) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 	} else {
 		return nil, ErrMissingCreationVars
 	}

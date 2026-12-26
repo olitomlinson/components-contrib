@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/uuid"
 	goora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/network"
 )
 
 const (
@@ -39,6 +40,17 @@ const (
 	oracleWalletLocationKey    = "oracleWalletLocation"
 	errMissingConnectionString = "missing connection string"
 	defaultTableName           = "state"
+	// defaultBulkGetChunkSize is the default per-chunk size for BulkGet
+	// requests. Matches Oracle's documented IN-list expression limit so that
+	// requests with this many keys or fewer execute as a single query,
+	// preserving pre-chunking behavior.
+	// Invariant: defaultBulkGetChunkSize <= maxBulkGetChunkSize.
+	defaultBulkGetChunkSize = 1000
+	// maxBulkGetChunkSize is Oracle's hard limit on the number of
+	// expressions in a SQL IN list, per the Oracle SQL Language Reference.
+	// Values above this limit are rejected by Oracle with ORA-01795
+	// ("maximum number of expressions in a list is 1000").
+	maxBulkGetChunkSize = 1000
 )
 
 // oracleDatabaseAccess implements dbaccess.
@@ -50,9 +62,39 @@ type oracleDatabaseAccess struct {
 }
 
 type oracleDatabaseMetadata struct {
-	ConnectionString     string
-	OracleWalletLocation string
-	TableName            string
+	ConnectionString     string `json:"connectionString"     mapstructure:"connectionString"`
+	OracleWalletLocation string `json:"oracleWalletLocation" mapstructure:"oracleWalletLocation"`
+	TableName            string `json:"tableName"            mapstructure:"tableName"`
+	// BulkGetChunkSize controls the maximum number of keys included in each
+	// internal SQL query issued by BulkGet. When the number of requested
+	// keys exceeds this value, BulkGet issues multiple chunked queries
+	// sequentially (not in parallel) and merges the results. Values less
+	// than or equal to 0 default to 1000; values above 1000 are clamped.
+	// See normalizeBulkGetChunkSize.
+	BulkGetChunkSize int `json:"bulkGetChunkSize" mapstructure:"bulkGetChunkSize"`
+
+	// Connection pool options — map to database/sql setters.
+	// A zero value means "not provided"; the corresponding setter is skipped
+	// to avoid overriding Go's built-in defaults unintentionally.
+
+	// MaxOpenConns is the maximum number of open connections to the database.
+	// Maps to db.SetMaxOpenConns. A value of 0 leaves the Go default (unlimited).
+	MaxOpenConns int `mapstructure:"maxOpenConns"`
+
+	// MaxIdleConns is the maximum number of connections in the idle connection pool.
+	// Maps to db.SetMaxIdleConns. When the value is 0 (not provided), the setter
+	// is skipped entirely so Go's database/sql default of 2 idle connections applies.
+	// Note: calling SetMaxIdleConns(0) would DISABLE idle connections, which is why
+	// we skip the call rather than passing the zero value through.
+	MaxIdleConns int `mapstructure:"maxIdleConns"`
+
+	// ConnMaxLifetime is the maximum amount of time a connection may be reused.
+	// Maps to db.SetConnMaxLifetime. A value of 0 leaves the Go default (unlimited).
+	ConnMaxLifetime time.Duration `mapstructure:"connMaxLifetime"`
+
+	// ConnMaxIdleTime is the maximum amount of time a connection may be idle.
+	// Maps to db.SetConnMaxIdleTime. A value of 0 leaves the Go default (unlimited).
+	ConnMaxIdleTime time.Duration `mapstructure:"connMaxIdleTime"`
 }
 
 // newOracleDatabaseAccess creates a new instance of oracleDatabaseAccess.
@@ -74,6 +116,39 @@ func parseMetadata(meta map[string]string) (oracleDatabaseMetadata, error) {
 	return m, err
 }
 
+// normalizeBulkGetChunkSize applies defaults and clamping to the configured
+// chunk size. Values <= 0 default to defaultBulkGetChunkSize; values above
+// Oracle's IN-list limit are clamped to maxBulkGetChunkSize with a warning.
+func normalizeBulkGetChunkSize(log logger.Logger, configured int) int {
+	if configured <= 0 {
+		return defaultBulkGetChunkSize
+	}
+	if configured > maxBulkGetChunkSize {
+		log.Warnf("bulkGetChunkSize %d exceeds Oracle's IN-list limit of %d; clamping to %d",
+			configured, maxBulkGetChunkSize, maxBulkGetChunkSize)
+		return maxBulkGetChunkSize
+	}
+	return configured
+}
+
+// applyConnectionPool applies positive connection pool settings to db.
+// Values <= 0 (zero or negative) are skipped so Go's built-in defaults are preserved.
+// Called by Init after sql.Open and before PingContext.
+func applyConnectionPool(db *sql.DB, m *oracleDatabaseMetadata) {
+	if m.MaxOpenConns > 0 {
+		db.SetMaxOpenConns(m.MaxOpenConns)
+	}
+	if m.MaxIdleConns > 0 {
+		db.SetMaxIdleConns(m.MaxIdleConns)
+	}
+	if m.ConnMaxLifetime > 0 {
+		db.SetConnMaxLifetime(m.ConnMaxLifetime)
+	}
+	if m.ConnMaxIdleTime > 0 {
+		db.SetConnMaxIdleTime(m.ConnMaxIdleTime)
+	}
+}
+
 // Init sets up OracleDatabase connection and ensures that the state table exists.
 func (o *oracleDatabaseAccess) Init(ctx context.Context, metadata state.Metadata) error {
 	meta, err := parseMetadata(metadata.Properties)
@@ -81,6 +156,7 @@ func (o *oracleDatabaseAccess) Init(ctx context.Context, metadata state.Metadata
 		return err
 	}
 
+	meta.BulkGetChunkSize = normalizeBulkGetChunkSize(o.logger, meta.BulkGetChunkSize)
 	o.metadata = meta
 
 	if o.metadata.ConnectionString == "" {
@@ -100,14 +176,25 @@ func (o *oracleDatabaseAccess) Init(ctx context.Context, metadata state.Metadata
 		return err
 	}
 
-	o.db = db
+	// Apply connection pool settings only when the user explicitly provided them,
+	// so we don't override Go's built-in defaults with zero values unintentionally.
+	applyConnectionPool(db, &meta)
 
-	err = db.PingContext(ctx)
-	if err != nil {
+	// Ping before assigning o.db so that a failed ping does not leave an
+	// unreachable *sql.DB handle in the struct (DB handle leak fix).
+	if err = db.PingContext(ctx); err != nil {
+		_ = db.Close()
 		return err
 	}
 
-	return o.ensureStateTable(o.metadata.TableName)
+	o.db = db
+
+	if err = o.ensureStateTable(o.metadata.TableName); err != nil {
+		_ = o.db.Close()
+		o.db = nil
+		return err
+	}
+	return nil
 }
 
 func parseConnectionString(meta oracleDatabaseMetadata) (string, error) {
@@ -152,7 +239,6 @@ func parseConnectionString(meta oracleDatabaseMetadata) (string, error) {
 
 	if meta.OracleWalletLocation != "" {
 		options["WALLET"] = meta.OracleWalletLocation
-		options["TRACE FILE"] = "trace.log"
 		options["SSL"] = "enable"
 		options["SSL Verify"] = "false"
 	}
@@ -218,21 +304,22 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 	if !req.HasETag() {
 		// Sprintf is required for table name because sql.DB does not substitute parameters for table names.
 		// Other parameters use sql.DB parameter substitution.
-		var stmt string
+		// With concurrency as first-write, an existing row is updated only if it's expired,
+		// because expired rows are hidden from reads but not deleted.
+		var matchedWhere string
 		if req.Options.Concurrency == state.FirstWrite {
-			stmt = `INSERT INTO ` + o.metadata.TableName + `
-				(key, value, binary_yn, etag, expiration_time)
-			VALUES
-				(:key, :value, :binary_yn, :etag, ` + ttlStatement + `) `
-		} else {
-			// As per Discord Thread https://discord.com/channels/778680217417809931/901141713089863710/938520959562952735 expiration time is reset in case of an update.
-			stmt = `MERGE INTO ` + o.metadata.TableName + ` t
-				USING (SELECT :key key, :value value, :binary_yn binary_yn, :etag etag FROM dual) new_state_to_store
-				ON (t.key = new_state_to_store.key)
-				WHEN MATCHED THEN UPDATE SET value = new_state_to_store.value, binary_yn = new_state_to_store.binary_yn, update_time = systimestamp, etag = new_state_to_store.etag, t.expiration_time = ` + ttlStatement + `
-				WHEN NOT MATCHED THEN INSERT (t.key, t.value, t.binary_yn, t.etag, t.expiration_time) VALUES (new_state_to_store.key, new_state_to_store.value, new_state_to_store.binary_yn, new_state_to_store.etag, ` + ttlStatement + ` ) `
+			matchedWhere = ` WHERE t.expiration_time IS NOT NULL AND t.expiration_time <= systimestamp`
 		}
+		// As per Discord Thread https://discord.com/channels/778680217417809931/901141713089863710/938520959562952735 expiration time is reset in case of an update.
+		stmt := `MERGE INTO ` + o.metadata.TableName + ` t
+			USING (SELECT :key key, :value value, :binary_yn binary_yn, :etag etag FROM dual) new_state_to_store
+			ON (t.key = new_state_to_store.key)
+			WHEN MATCHED THEN UPDATE SET value = new_state_to_store.value, binary_yn = new_state_to_store.binary_yn, update_time = systimestamp, etag = new_state_to_store.etag, t.expiration_time = ` + ttlStatement + matchedWhere + `
+			WHEN NOT MATCHED THEN INSERT (t.key, t.value, t.binary_yn, t.etag, t.expiration_time) VALUES (new_state_to_store.key, new_state_to_store.value, new_state_to_store.binary_yn, new_state_to_store.etag, ` + ttlStatement + ` ) `
 		result, err = db.ExecContext(ctx, stmt, req.Key, value, binaryYN, etag)
+		if req.Options.Concurrency == state.FirstWrite && isFirstWriteConflict(err) {
+			return state.NewETagError(state.ETagMismatch, err)
+		}
 	} else {
 		// When first write policy is indicated, an existing record has to be updated - one that has the etag provided.
 		updateStatement := `UPDATE ` + o.metadata.TableName + ` SET
@@ -243,7 +330,7 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 			  expiration_time = ` + ttlStatement + `
 			 WHERE key = :key
 			   AND etag = :etag
-			   AND (expiration_time IS NULL OR expiration_time >= systimestamp)`
+			   AND (expiration_time IS NULL OR expiration_time > systimestamp)`
 		result, err = db.ExecContext(ctx, updateStatement, value, binaryYN, etag, req.Key, *req.ETag)
 	}
 	if err != nil {
@@ -254,12 +341,19 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 		return err
 	}
 	if rows != 1 {
-		if req.HasETag() {
+		if req.HasETag() || req.Options.Concurrency == state.FirstWrite {
 			return state.NewETagError(state.ETagMismatch, err)
 		}
 		return errors.New("no item was updated")
 	}
 	return nil
+}
+
+// isFirstWriteConflict reports whether err is ORA-00001 (unique constraint violated),
+// which the first-write MERGE returns when another writer inserts the key concurrently.
+func isFirstWriteConflict(err error) bool {
+	var oErr *network.OracleError
+	return errors.As(err, &oErr) && oErr.ErrCode == 1
 }
 
 // Get returns data from the database. If data does not exist for the key an empty state.GetResponse will be returned.
@@ -312,20 +406,72 @@ func (o *oracleDatabaseAccess) Get(ctx context.Context, req *state.GetRequest) (
 	}, nil
 }
 
+// BulkGet retrieves multiple keys. When the number of requested keys exceeds
+// the configured BulkGetChunkSize, BulkGet issues multiple chunked queries
+// sequentially (not in parallel) and merges the results. This avoids Oracle's
+// hard 1000-expression limit on IN lists and reduces index pressure for large
+// key sets.
+//
+// The default chunk size equals Oracle's IN-list limit (1000), so callers
+// with <= 1000 keys see identical behavior to the pre-chunking implementation.
 func (o *oracleDatabaseAccess) BulkGet(ctx context.Context, req []state.GetRequest) ([]state.BulkGetResponse, error) {
 	if len(req) == 0 {
 		return []state.BulkGetResponse{}, nil
 	}
 
+	// Validate all keys upfront — an empty key is a programmer bug, not a
+	// per-key data issue, so we fail fast before issuing any query.
+	for _, r := range req {
+		if r.Key == "" {
+			return nil, errors.New("missing key in bulk get operation")
+		}
+	}
+
+	chunkSize := o.metadata.BulkGetChunkSize
+
+	// Fast path: input fits in one chunk — no allocation overhead.
+	if len(req) <= chunkSize {
+		return o.bulkGetChunk(ctx, req), nil
+	}
+
+	// Chunked path: sequential chunks, results concatenated.
+	res := make([]state.BulkGetResponse, 0, len(req))
+	for start := 0; start < len(req); start += chunkSize {
+		// Check context between chunks so a cancelled context stops promptly
+		// instead of issuing wasted round-trips.
+		if err := ctx.Err(); err != nil {
+			for _, r := range req[start:] {
+				res = append(res, state.BulkGetResponse{
+					Key:   r.Key,
+					Error: err.Error(),
+				})
+			}
+			return res, nil
+		}
+
+		end := start + chunkSize
+		if end > len(req) {
+			end = len(req)
+		}
+
+		res = append(res, o.bulkGetChunk(ctx, req[start:end])...)
+	}
+	return res, nil
+}
+
+// bulkGetChunk executes a single IN-clause query for the given requests.
+// Pre-condition: req is non-empty and all keys are non-empty.
+//
+// Errors surface as per-key Error entries in the response (consistent with
+// other state stores like Redis and SQL Server), so this helper never returns
+// a hard error.
+func (o *oracleDatabaseAccess) bulkGetChunk(ctx context.Context, req []state.GetRequest) []state.BulkGetResponse {
 	// Oracle supports the IN operator for bulk operations
 	// Build the IN clause with bind variables
 	// Oracle uses :1, :2, etc. for bind variables in the IN clause
 	params := make([]any, len(req))
 	bindVars := make([]string, len(req))
 	for i, r := range req {
-		if r.Key == "" {
-			return nil, errors.New("missing key in bulk get operation")
-		}
 		params[i] = r.Key
 		bindVars[i] = ":" + strconv.Itoa(i+1)
 	}
@@ -337,7 +483,17 @@ func (o *oracleDatabaseAccess) BulkGet(ctx context.Context, req []state.GetReque
 
 	rows, err := o.db.QueryContext(ctx, query, params...)
 	if err != nil {
-		return nil, err
+		// If the query fails, return per-key error entries instead of
+		// propagating the error, for consistency with other state stores
+		// (e.g. Redis, SQL Server) which return HTTP 200 with per-key errors.
+		res := make([]state.BulkGetResponse, len(req))
+		for i, r := range req {
+			res[i] = state.BulkGetResponse{
+				Key:   r.Key,
+				Error: "bulk get query failed: " + err.Error(),
+			}
+		}
+		return res
 	}
 	defer rows.Close()
 
@@ -347,8 +503,11 @@ func (o *oracleDatabaseAccess) BulkGet(ctx context.Context, req []state.GetReque
 
 	for rows.Next() {
 		if n >= len(req) {
-			// Sanity check to prevent panics, which should never happen
-			return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
+			// Defensive: Oracle returned more rows than we have slots for.
+			// Not expected (PK-on-key, bind params are distinct), but drop
+			// the extras rather than panic so the collected results survive.
+			o.logger.Warnf("Oracle BulkGet: query returned more records than expected (%d), discarding extras", len(req))
+			break
 		}
 
 		var (
@@ -383,10 +542,22 @@ func (o *oracleDatabaseAccess) BulkGet(ctx context.Context, req []state.GetReque
 					data []byte
 				)
 				if err = json.Unmarshal([]byte(value), &s); err != nil {
-					return nil, err
+					res[n] = state.BulkGetResponse{
+						Key:   key,
+						Error: "failed to decode binary value: " + err.Error(),
+					}
+					foundKeys[key] = struct{}{}
+					n++
+					continue
 				}
 				if data, err = base64.StdEncoding.DecodeString(s); err != nil {
-					return nil, err
+					res[n] = state.BulkGetResponse{
+						Key:   key,
+						Error: "failed to decode binary value: " + err.Error(),
+					}
+					foundKeys[key] = struct{}{}
+					n++
+					continue
 				}
 				response.Data = data
 			} else {
@@ -400,21 +571,36 @@ func (o *oracleDatabaseAccess) BulkGet(ctx context.Context, req []state.GetReque
 		n++
 	}
 
+	// rows.Err() reports errors from iteration; return what we have as per-key
+	// errors for any keys not yet found, for consistency with other stores.
 	if err = rows.Err(); err != nil {
-		return nil, err
+		errMsg := err.Error()
+		anyUnfound := false
+		for _, r := range req {
+			if _, ok := foundKeys[r.Key]; !ok {
+				anyUnfound = true
+				if n >= len(req) {
+					break
+				}
+				res[n] = state.BulkGetResponse{
+					Key:   r.Key,
+					Error: "rows iteration failed: " + errMsg,
+				}
+				foundKeys[r.Key] = struct{}{}
+				n++
+			}
+		}
+		if !anyUnfound {
+			o.logger.Warnf("Oracle BulkGet: rows iteration error after all rows processed: %v", err)
+		}
+		return res[:n]
 	}
 
 	// Populate missing keys with empty values
 	// This is to ensure consistency with the other state stores that implement BulkGet as a loop over Get, and with the Get method
 	if len(foundKeys) < len(req) {
-		var ok bool
 		for _, r := range req {
-			_, ok = foundKeys[r.Key]
-			if !ok {
-				if n >= len(req) {
-					// Sanity check to prevent panics, which should never happen
-					return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
-				}
+			if _, ok := foundKeys[r.Key]; !ok {
 				res[n] = state.BulkGetResponse{
 					Key: r.Key,
 				}
@@ -423,7 +609,7 @@ func (o *oracleDatabaseAccess) BulkGet(ctx context.Context, req []state.GetReque
 		}
 	}
 
-	return res[:n], nil
+	return res[:n]
 }
 
 // Delete removes an item from the state store.
@@ -440,7 +626,7 @@ func (o *oracleDatabaseAccess) doDelete(ctx context.Context, db querier, req *st
 	if !req.HasETag() {
 		result, err = db.ExecContext(ctx, "DELETE FROM "+o.metadata.TableName+" WHERE key = :key", req.Key)
 	} else {
-		result, err = db.ExecContext(ctx, "DELETE FROM "+o.metadata.TableName+" WHERE key = :key AND etag = :etag", req.Key, *req.ETag)
+		result, err = db.ExecContext(ctx, "DELETE FROM "+o.metadata.TableName+" WHERE key = :key AND etag = :etag AND (expiration_time IS NULL OR expiration_time > systimestamp)", req.Key, *req.ETag)
 	}
 	if err != nil {
 		return err
@@ -497,6 +683,7 @@ func (o *oracleDatabaseAccess) ensureStateTable(stateTableName string) error {
 	}
 	if !exists {
 		o.logger.Info("Creating state table")
+		//nolint:gosec // DDL: table name not parameterizable, comes from validated component config
 		createTable := `CREATE TABLE ` + stateTableName + ` (
 						key varchar2(100) NOT NULL PRIMARY KEY,
 						value clob NOT NULL,
@@ -526,4 +713,85 @@ func tableExists(db *sql.DB, tableName string) (bool, error) {
 		return false, nil // Likely a table does not exist error
 	}
 	return true, nil
+}
+
+func (o *oracleDatabaseAccess) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	if len(req.Pattern) == 0 {
+		return nil, state.ErrKeysLikeEmptyPattern
+	}
+	if o.db == nil {
+		return nil, errors.New("oracle db not initialized")
+	}
+
+	table := o.metadata.TableName
+
+	baseWhere := " WHERE key LIKE :pat ESCAPE '\\' AND (expiration_time IS NULL OR expiration_time > SYSTIMESTAMP) "
+
+	args := []any{req.Pattern}
+
+	seek := ""
+	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
+		seek = " AND key > :token "
+		args = append(args, *req.ContinuationToken)
+	}
+
+	orderBy := " ORDER BY key ASC "
+
+	var query string
+	var pageSize uint32
+
+	if req.PageSize != nil && *req.PageSize > 0 {
+		pageSize = *req.PageSize
+		take := int64(pageSize) + 1
+
+		query = fmt.Sprintf(`
+SELECT key FROM (
+  SELECT key
+  FROM %s
+  %s%s%s
+)
+WHERE ROWNUM <= :take
+`, table, baseWhere, seek, orderBy)
+
+		args = append(args, take)
+	} else {
+		query = fmt.Sprintf(`
+SELECT key
+FROM %s
+%s%s%s
+`, table, baseWhere, seek, orderBy)
+	}
+
+	rows, err := o.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	keys := make([]string, 0, 256)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	resp := &state.KeysLikeResponse{
+		Keys: make([]string, 0, len(keys)),
+	}
+
+	//nolint:gosec
+	if pageSize > 0 && uint32(len(keys)) > pageSize {
+		keys = keys[:pageSize]
+		// The next page seeks with key > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
+	}
+
+	resp.Keys = append(resp.Keys, keys...)
+	return resp, nil
 }

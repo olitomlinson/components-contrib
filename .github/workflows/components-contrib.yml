@@ -14,10 +14,10 @@
 name: "Build, Lint, Unit Test - Linux AMD64 Only"
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - feature/*
-      - gh-readonly-queue/main/*
   pull_request:
     branches:
       - main
@@ -33,20 +33,20 @@ jobs:
       GOOS: linux
       GOARCH: amd64
       GOPROXY: https://proxy.golang.org
-      GOLANGCI_LINT_VER: "v1.64.6"
+      GOLANGCI_LINT_VER: "v2.14.0"
     steps:
       - name: Check out code into the Go module directory
         if: ${{ steps.skip_check.outputs.should_skip != 'true' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Set up Go
         id: setup-go
         if: ${{ steps.skip_check.outputs.should_skip != 'true' }}
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: 'false'
       - name: Cache Go modules (Linux)
-        uses: actions/cache@v3
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/go-build
@@ -62,7 +62,7 @@ jobs:
         run: make check-component-metadata
       - name: Run golangci-lint
         if: steps.skip_check.outputs.should_skip != 'true'
-        uses: golangci/golangci-lint-action@v6.0.1
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
           version: ${{ env.GOLANGCI_LINT_VER }}
           skip-cache: true
@@ -84,4 +84,35 @@ jobs:
         run: make test
       - name: Codecov
         if: matrix.target_arch == 'amd64' && matrix.target_os == 'linux'
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
+
+  check-metadata-bundle-changes:
+    name: Detect metadata file changes
+    runs-on: ubuntu-latest
+    outputs:
+      metadata: ${{ steps.filter.outputs.metadata }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            metadata:
+              - '**/metadata.yaml'
+              - 'component-metadata-schema.json'
+
+  check-metadata-bundle:
+    name: Check component metadata bundle
+    needs: check-metadata-bundle-changes
+    if: needs.check-metadata-bundle-changes.outputs.metadata == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: 'false'
+      - name: Check component metadata bundle can be generated
+        run: make bundle-component-metadata

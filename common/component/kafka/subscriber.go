@@ -37,30 +37,30 @@ func (k *Kafka) Subscribe(ctx context.Context, handlerConfig SubscriptionHandler
 	k.wg.Add(1)
 	go func() {
 		defer k.wg.Done()
-		postAction := func() {}
+		isGraceful := false
 
 		select {
 		case <-ctx.Done():
-			err := context.Cause(ctx)
-			if errors.Is(err, pubsub.ErrGracefulShutdown) {
+			if errors.Is(context.Cause(ctx), pubsub.ErrGracefulShutdown) {
+				isGraceful = true
 				k.logger.Debugf("Kafka component is closing. Context is done due to shutdown process.")
-				postAction = func() {
-					if k.clients != nil && k.clients.consumerGroup != nil {
-						k.logger.Debugf("Kafka component is closing. Closing consumer group.")
-						err := k.clients.consumerGroup.Close()
-						if err != nil {
-							k.logger.Errorf("failed to close consumer group: %w", err)
-						}
-					}
-				}
 			}
-
 		case <-k.closeCh:
 			k.logger.Debugf("Kafka component is closing. Channel is closed.")
 		}
 
 		k.subscribeLock.Lock()
 		defer k.subscribeLock.Unlock()
+
+		// On graceful shutdown, pause fetching from the broker before tearing
+		// down the consumer group. Pausing here stops Sarama from issuing
+		// further FetchRequests while the consume goroutine winds down,
+		// keeping the close path quieter and bounding any last-second
+		// claim-buffer growth between session cancel and LeaveGroup.
+		if cg := k.currentConsumerGroup(); isGraceful && cg != nil {
+			k.logger.Debugf("Pausing all partitions before closing consumer group.")
+			cg.PauseAll()
+		}
 
 		k.logger.Debugf("Unsubscribing to topic: %v", topics)
 
@@ -69,7 +69,19 @@ func (k *Kafka) Subscribe(ctx context.Context, handlerConfig SubscriptionHandler
 		}
 
 		k.reloadConsumerGroup()
-		postAction()
+
+		// Only the last subscription to exit closes the consumer group.
+		// Closing while sibling Subscribe goroutines still hold subscriptions
+		// on the same component would race with the new consume goroutine
+		// reloadConsumerGroup just started for the remaining topics, leaving
+		// it to error out with "tried to use a consumer group that was
+		// closed".
+		if cg := k.currentConsumerGroup(); isGraceful && len(k.subscribeTopics) == 0 && cg != nil {
+			k.logger.Debugf("Last subscription closing; closing consumer group.")
+			if err := cg.Close(); err != nil {
+				k.logger.Errorf("failed to close consumer group: %v", err)
+			}
+		}
 	}()
 }
 
@@ -105,20 +117,25 @@ func (k *Kafka) reloadConsumerGroup() {
 func (k *Kafka) consume(ctx context.Context, topics []string, consumer *consumer) {
 	for {
 		clients, err := k.latestClients()
-		if err != nil || clients == nil {
-			k.logger.Errorf("failed to get latest Kafka clients: %w", err)
-			return
-		}
-		if clients.consumerGroup == nil {
+		switch {
+		case err != nil || clients == nil:
+			// latestClients can only fail while first creating the clients
+			// (e.g. brokers unreachable); its cached path is infallible.
+			// Producer recreation deliberately lives on the publish path
+			// (transactionalProducer), not here, so a producer-side problem
+			// never gates consumption. Retry below instead of returning.
+			k.logger.Errorf("failed to get latest Kafka clients: %v. Retrying...", err)
+		case clients.consumerGroup == nil:
 			k.logger.Errorf("component is closed")
 			return
-		}
-		err = clients.consumerGroup.Consume(ctx, topics, consumer)
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-		if err != nil {
-			k.logger.Errorf("Error consuming %v. Retrying...: %v", topics, err)
+		default:
+			err = clients.consumerGroup.Consume(ctx, topics, consumer)
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if err != nil {
+				k.logger.Errorf("Error consuming %v. Retrying...: %v", topics, err)
+			}
 		}
 
 		select {

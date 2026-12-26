@@ -33,6 +33,7 @@ import (
 	kitmd "github.com/dapr/kit/metadata"
 )
 
+// TODO: these should be configured in the metadata.yaml file and be part of the metadata struct with proper json tags.
 const (
 	collapseIDKey     = "apns-collapse-id"
 	developmentKey    = "development"
@@ -67,6 +68,7 @@ type APNS struct {
 	authorizationBuilder *authorizationBuilder
 }
 
+// TODO: use proper tags
 type APNSmetadata struct {
 	Development bool   `mapstructure:"development"`
 	KeyID       string `mapstructure:"key-id"`
@@ -264,7 +266,7 @@ func makeErrorResponse(httpResponse *http.Response) (*bindings.InvokeResponse, e
 // GetComponentMetadata returns the metadata of the component.
 func (a *APNS) GetComponentMetadata() (metadataInfo contribMetadata.MetadataMap) {
 	metadataStruct := APNSmetadata{}
-	contribMetadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, contribMetadata.BindingType)
+	_ = contribMetadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, contribMetadata.BindingType)
 	return
 }
 

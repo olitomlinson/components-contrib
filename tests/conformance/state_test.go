@@ -41,10 +41,12 @@ import (
 	s_oracledatabase "github.com/dapr/components-contrib/state/oracledatabase"
 	s_postgresql_v1 "github.com/dapr/components-contrib/state/postgresql/v1"
 	s_postgresql_v2 "github.com/dapr/components-contrib/state/postgresql/v2"
+	s_ravendb "github.com/dapr/components-contrib/state/ravendb"
 	s_redis "github.com/dapr/components-contrib/state/redis"
 	s_rethinkdb "github.com/dapr/components-contrib/state/rethinkdb"
 	s_sqlite "github.com/dapr/components-contrib/state/sqlite"
 	s_sqlserver "github.com/dapr/components-contrib/state/sqlserver"
+	s_sqlserver_v2 "github.com/dapr/components-contrib/state/sqlserver/v2"
 	conf_state "github.com/dapr/components-contrib/tests/conformance/state"
 )
 
@@ -81,6 +83,10 @@ func loadStateStore(name string) state.Store {
 		return s_redis.NewRedisStateStore(testLogger)
 	case "redis.v7":
 		return s_redis.NewRedisStateStore(testLogger)
+	case "redis.valkey8":
+		return s_redis.NewRedisStateStore(testLogger)
+	case "redis.valkey9":
+		return s_redis.NewRedisStateStore(testLogger)
 	case "azure.blobstorage.v1":
 		return s_blobstorage_v1.NewAzureBlobStorageStore(testLogger)
 	case "azure.blobstorage.v2":
@@ -93,6 +99,12 @@ func loadStateStore(name string) state.Store {
 		return s_sqlserver.New(testLogger)
 	case "sqlserver":
 		return s_sqlserver.New(testLogger)
+	case "sqlserver.v2":
+		return s_sqlserver_v2.New(testLogger)
+	case "sqlserver.docker":
+		return s_sqlserver.New(testLogger)
+	case "sqlserver.v2.docker":
+		return s_sqlserver_v2.New(testLogger)
 	case "postgresql.v1.docker":
 		return s_postgresql_v1.NewPostgreSQLStateStore(testLogger)
 	case "postgresql.v1.azure":
@@ -133,6 +145,8 @@ func loadStateStore(name string) state.Store {
 		return s_awsdynamodb.NewDynamoDBStateStore(testLogger)
 	case "aws.dynamodb.terraform":
 		return s_awsdynamodb.NewDynamoDBStateStore(testLogger)
+	case "aws-floci.dynamodb":
+		return s_awsdynamodb.NewDynamoDBStateStore(testLogger)
 	case "etcd.v1":
 		return s_etcd.NewEtcdStateStoreV1(testLogger)
 	case "etcd.v2":
@@ -141,6 +155,8 @@ func loadStateStore(name string) state.Store {
 		return s_gcpfirestore.NewFirestoreStateStore(testLogger)
 	case "gcp.firestore.cloud":
 		return s_gcpfirestore.NewFirestoreStateStore(testLogger)
+	case "ravendb":
+		return s_ravendb.NewRavenDB(testLogger)
 	case "coherence":
 		return s_coherence.NewCoherenceStateStore(testLogger)
 	default:

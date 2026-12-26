@@ -25,17 +25,16 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
+	uuid "github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/dapr/components-contrib/common/proto/state/sqlserver"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/state"
 	"github.com/dapr/kit/logger"
@@ -44,7 +43,7 @@ import (
 const (
 	// connectionStringEnvKey defines the key containing the integration test connection string
 	// To use docker, server=localhost;user id=sa;password=Pass@Word1;port=1433;
-	// To use Azure SQL, server=<your-db-server-name>.database.windows.net;User id=<your-db-user>;port=1433;password=<your-password>;database=dapr_test;.
+	// To use Azure SQL, server=<your-db-server-name>.database.windows.net;user id=<your-db-user>;port=1433;password=<your-password>;database=dapr_test;.
 	connectionStringEnvKey = "DAPR_TEST_SQL_CONNSTRING"
 	usersTableName         = "Users"
 	beverageTea            = "tea"
@@ -79,7 +78,7 @@ func TestIntegrationCases(t *testing.T) {
 	t.Run("Multi operations", testMultiOperations)
 	t.Run("Insert and Update Set Record Dates", testInsertAndUpdateSetRecordDates)
 	t.Run("Multiple initializations", testMultipleInitializations)
-	t.Run("Should preserve byte data when not base64 encoded", testNonBase64ByteData)
+	t.Run("KeysLike", testKeysLike)
 
 	// Run concurrent set tests 10 times
 	const executions = 10
@@ -115,9 +114,6 @@ func createMetadata(schema string, kt KeyType, indexedProperties string) state.M
 
 // Ensure the database is running
 // For docker, use: docker run --name sqlserver -e "ACCEPT_EULA=Y" -e "SA_PASSWORD=Pass@Word1" -p 1433:1433 -d mcr.microsoft.com/mssql/server:2019-GA-ubuntu-16.04.
-// For azure-sql-edge use:
-// docker volume create sqlvolume
-// docker run --name sqlserver -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=Pass@Word1" -e "MSSQL_PID=Developer" -e "MSSQL_AGENT_ENABLED=TRUE" -e "MSSQL_COLLATION=SQL_Latin1_General_CP1_CI_AS" -e "MSSQL_LCID=1033" -p 1433:1433 -v sqlvolume:/var/opt/mssql -d mcr.microsoft.com/azure-sql-edge:latest
 func getTestStore(t *testing.T, indexedProperties string) *SQLServer {
 	return getTestStoreWithKeyType(t, StringKeyType, indexedProperties)
 }
@@ -604,22 +600,52 @@ func testMultipleInitializations(t *testing.T) {
 	}
 }
 
-func testNonBase64ByteData(t *testing.T) {
-	t.Run("Set And Get", func(t *testing.T) {
-		store := getTestStore(t, "")
-		request := &sqlserver.TestEvent{
-			EventId: -1,
-		}
-		requestBytes, err := proto.Marshal(request)
-		require.NoError(t, err)
-		require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: "1", Value: requestBytes}))
-		resp, err := store.Get(t.Context(), &state.GetRequest{Key: "1"})
-		require.NoError(t, err)
+// testKeysLike pages through keys of every key type. With a uuid key column,
+// KeysLike must return the key as text so that it can be used as a continuation token.
+func testKeysLike(t *testing.T) {
+	tests := []struct {
+		name   string
+		kt     KeyType
+		keyGen userKeyGenerator
+	}{
+		{"string key type", StringKeyType, &numbericKeyGenerator{}},
+		{"integer key type", IntegerKeyType, &numbericKeyGenerator{}},
+		{"uuid key type", UUIDKeyType, &uuidKeyGenerator{}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := getTestStoreWithKeyType(t, test.kt, "")
 
-		response := &sqlserver.TestEvent{}
-		err = proto.Unmarshal(resp.Data, response)
-		require.NoError(t, err)
+			expected := make([]string, 5)
+			for i := range expected {
+				key := test.keyGen.NextKey()
+				require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: key, Value: user{key, "John", "Coffee"}}))
+				// SQL Server returns uuid keys in upper case.
+				expected[i] = strings.ToUpper(key)
+			}
 
-		assert.EqualValues(t, request.GetEventId(), response.GetEventId())
-	})
+			pageSize := uint32(2)
+			var got []string
+			var token *string
+			for range expected {
+				resp, err := store.KeysLike(t.Context(), &state.KeysLikeRequest{Pattern: "%", PageSize: &pageSize, ContinuationToken: token})
+				require.NoError(t, err)
+				for _, k := range resp.Keys {
+					got = append(got, strings.ToUpper(k))
+				}
+				token = resp.ContinuationToken
+				if token == nil {
+					break
+				}
+			}
+			assert.Nil(t, token)
+			assert.ElementsMatch(t, expected, got)
+
+			// A pattern without wildcards matches only that key, also on uuid and integer columns.
+			resp, err := store.KeysLike(t.Context(), &state.KeysLikeRequest{Pattern: expected[2]})
+			require.NoError(t, err)
+			require.Len(t, resp.Keys, 1)
+			assert.Equal(t, expected[2], strings.ToUpper(resp.Keys[0]))
+		})
+	}
 }

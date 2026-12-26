@@ -274,8 +274,9 @@ func TestSetHandlesErr(t *testing.T) {
 
 		// Assert
 		require.Error(t, err)
-		assert.IsType(t, &state.ETagError{}, err)
-		assert.Equal(t, state.ETagMismatch, err.(*state.ETagError).Kind())
+		var tagErr *state.ETagError
+		require.ErrorAs(t, err, &tagErr)
+		assert.Equal(t, state.ETagMismatch, tagErr.Kind())
 	})
 }
 
@@ -342,8 +343,9 @@ func TestDeleteWithErr(t *testing.T) {
 
 		// Assert
 		require.Error(t, err)
-		assert.IsType(t, &state.ETagError{}, err)
-		assert.Equal(t, state.ETagMismatch, err.(*state.ETagError).Kind())
+		var tagErr *state.ETagError
+		require.ErrorAs(t, err, &tagErr)
+		assert.Equal(t, state.ETagMismatch, tagErr.Kind())
 	})
 }
 
@@ -499,6 +501,8 @@ func TestEnsureStateTableCreatesTable(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"exists"}).AddRow(0)
 	m.mock1.ExpectQuery("SELECT EXISTS").WillReturnRows(rows)
 	m.mock1.ExpectExec("CREATE TABLE").WillReturnResult(sqlmock.NewResult(1, 1))
+	rows = sqlmock.NewRows([]string{"exists"}).AddRow(1)
+	m.mock1.ExpectQuery("SELECT count(/*)").WillReturnRows(rows)
 	rows = sqlmock.NewRows([]string{"exists"}).AddRow(1)
 	m.mock1.ExpectQuery("SELECT count(/*)").WillReturnRows(rows)
 	m.mock1.ExpectExec("CREATE PROCEDURE").WillReturnResult(sqlmock.NewResult(1, 1))
@@ -928,4 +932,9 @@ func TestValidIdentifier(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_KeysLike(t *testing.T) {
+	m, _ := mockDatabase(t)
+	var _ state.KeysLiker = m.mySQL
 }

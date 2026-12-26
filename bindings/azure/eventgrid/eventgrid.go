@@ -31,13 +31,15 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	armeventgrid "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/eventgrid/armeventgrid/v2"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/httprc/v3"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jws"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/valyala/fasthttp"
 
 	"github.com/dapr/components-contrib/bindings"
 	azauth "github.com/dapr/components-contrib/common/authentication/azure"
+	_ "github.com/dapr/components-contrib/common/jwkcompat"
 	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/kit/logger"
@@ -51,9 +53,14 @@ const (
 	// Format for the "jwks_uri" endpoint
 	// The %s refers to the tenant ID
 	jwksURIFormat = "https://login.microsoftonline.com/%s/discovery/v2.0/keys"
-	// Format for the "iss" claim in the JWT
+	// Format for the "iss" claim in the JWT (Azure AD v2.0)
 	// The %s refers to the tenant ID
 	jwtIssuerFormat = "https://login.microsoftonline.com/%s/v2.0"
+	// Format for the "iss" claim in the JWT (Azure AD v1.0 - legacy)
+	// The %s refers to the tenant ID
+	jwtIssuerV1Format = "https://sts.windows.net/%s/"
+	// Eventgrid managed identity issuer
+	eventGridIssuer = "https://eventgrid.azure.net"
 )
 
 // AzureEventGrid allows sending/receiving Azure Event Grid events.
@@ -111,12 +118,14 @@ func (a *AzureEventGrid) Init(_ context.Context, metadata bindings.Metadata) err
 
 var matchAuthHeader = regexp.MustCompile(`(?i)^(Bearer )?(([A-Za-z0-9_-]+\.){2}[A-Za-z0-9_-]+)$`)
 
-func (a *AzureEventGrid) validateAuthHeader(ctx context.Context, authorizationHeader string) bool {
+func (a *AzureEventGrid) validateAuthHeader(ctx *fasthttp.RequestCtx) bool {
 	// Extract the bearer token from the header
+	authorizationHeader := string(ctx.Request.Header.Peek("authorization"))
 	if authorizationHeader == "" {
 		a.logger.Error("Incoming webhook request does not contain an Authorization header")
 		return false
 	}
+
 	match := matchAuthHeader.FindStringSubmatch(authorizationHeader)
 	if len(match) < 3 {
 		a.logger.Error("Incoming webhook request does not contain a valid bearer token in the Authorization header")
@@ -124,21 +133,98 @@ func (a *AzureEventGrid) validateAuthHeader(ctx context.Context, authorizationHe
 	}
 	token := match[2]
 
-	// Validate the JWT
-	_, err := jwt.ParseString(
-		token,
-		jwt.WithKeySet(a.jwks, jws.WithInferAlgorithmFromKey(true)),
-		jwt.WithAudience(a.metadata.azureClientID),
-		jwt.WithIssuer(fmt.Sprintf(jwtIssuerFormat, a.metadata.azureTenantID)),
-		jwt.WithAcceptableSkew(5*time.Minute),
-		jwt.WithContext(ctx),
-	)
+	// First, parse the JWT to see what claims we received
+	parsedToken, err := jwt.ParseString(token, jwt.WithVerify(false))
 	if err != nil {
-		a.logger.Errorf("Failed to validate JWT in the incoming webhook request: %v", err)
+		a.logger.Errorf("Failed to parse JWT: %v", err)
 		return false
 	}
 
-	return true
+	actualIssuer, _ := parsedToken.Issuer()
+	azureADV2Issuer := fmt.Sprintf(jwtIssuerFormat, a.metadata.azureTenantID)
+	expectedAudience := a.metadata.azureClientID
+	switch actualIssuer {
+	case azureADV2Issuer:
+		// AzureAD v2.0 issuer
+		_, err = jwt.ParseString(
+			token,
+			jwt.WithKeySet(a.jwks, jws.WithInferAlgorithmFromKey(true)),
+			jwt.WithAudience(expectedAudience),
+			jwt.WithIssuer(azureADV2Issuer),
+			jwt.WithAcceptableSkew(5*time.Minute),
+			jwt.WithContext(context.Background()),
+		)
+		if err == nil {
+			return true
+		}
+
+		// Also check webhook URL as audience
+		_, err = jwt.ParseString(
+			token,
+			jwt.WithKeySet(a.jwks, jws.WithInferAlgorithmFromKey(true)),
+			jwt.WithAudience(a.metadata.SubscriberEndpoint),
+			jwt.WithIssuer(azureADV2Issuer),
+			jwt.WithAcceptableSkew(5*time.Minute),
+			jwt.WithContext(context.Background()),
+		)
+		if err == nil {
+			return true
+		}
+
+		a.logger.Errorf("JWT validation failed for AzureAD v2.0 issuer")
+		return false
+
+	case fmt.Sprintf(jwtIssuerV1Format, a.metadata.azureTenantID):
+		// AzureAD v1.0 issuer
+		a.logger.Infof("Detected AzureAD v1.0 issuer, validating...")
+		_, err = jwt.ParseString(
+			token,
+			jwt.WithKeySet(a.jwks, jws.WithInferAlgorithmFromKey(true)),
+			jwt.WithAudience(expectedAudience),
+			jwt.WithIssuer(actualIssuer),
+			jwt.WithAcceptableSkew(5*time.Minute),
+			jwt.WithContext(context.Background()),
+		)
+		if err == nil {
+			return true
+		}
+		_, err = jwt.ParseString(
+			token,
+			jwt.WithKeySet(a.jwks, jws.WithInferAlgorithmFromKey(true)),
+			jwt.WithAudience(a.metadata.SubscriberEndpoint),
+			jwt.WithIssuer(actualIssuer),
+			jwt.WithAcceptableSkew(5*time.Minute),
+			jwt.WithContext(context.Background()),
+		)
+		if err == nil {
+			return true
+		}
+
+		a.logger.Errorf("JWT validation failed for AzureAD v1.0 issuer")
+		return false
+
+	case eventGridIssuer:
+		// eventgrid managed identity issuer - use webhook URL as audience
+		_, err = jwt.ParseString(
+			token,
+			jwt.WithKeySet(a.jwks, jws.WithInferAlgorithmFromKey(true)),
+			jwt.WithAudience(a.metadata.SubscriberEndpoint),
+			jwt.WithIssuer(eventGridIssuer),
+			jwt.WithAcceptableSkew(5*time.Minute),
+			jwt.WithContext(context.Background()),
+		)
+		if err == nil {
+			return true
+		}
+
+		a.logger.Errorf("JWT validation failed for eventgrid issuer: %v", err)
+		return false
+
+	default:
+		a.logger.Errorf("Unexpected JWT issuer: %s. Expected either '%s', '%s', or '%s'",
+			actualIssuer, azureADV2Issuer, fmt.Sprintf(jwtIssuerV1Format, a.metadata.azureTenantID), eventGridIssuer)
+		return false
+	}
 }
 
 // Initializes the JWKS cache
@@ -146,16 +232,33 @@ func (a *AzureEventGrid) initJWKSCache(ctx context.Context) error {
 	// Init the cache with the given URL
 	jwkURL := fmt.Sprintf(jwksURIFormat, a.metadata.azureTenantID)
 
-	c := jwk.NewCache(ctx)
-	c.Register(jwkURL, jwk.WithMinRefreshInterval(15*time.Minute))
+	const minRefreshInterval = 15 * time.Minute
+	resource, err := httprc.NewResource[jwk.Set](jwkURL, jwk.Transformer{},
+		httprc.WithMinInterval(minRefreshInterval),
+		httprc.WithHTTPClient(jwk.DefaultHTTPClient()),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create JWKS resource: %w", err)
+	}
+	// Push the first background fetch out, so the Refresh below is the only request at startup and returns its error
+	resource.SetNext(time.Now().Add(minRefreshInterval))
+
+	ctrl, err := httprc.NewClient().Start(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to start JWKS cache: %w", err)
+	}
+	err = ctrl.Add(ctx, resource, httprc.WithWaitReady(false))
+	if err != nil {
+		return fmt.Errorf("failed to register JWKS cache: %w", err)
+	}
 
 	// Do a first refresh to validate the JWKS keybag
-	_, err := c.Refresh(ctx, jwkURL)
+	err = ctrl.Refresh(ctx, jwkURL)
 	if err != nil {
 		return fmt.Errorf("failed to perform initial refresh of JWKS: %w", err)
 	}
 
-	a.jwks = jwk.NewCachedSet(c, jwkURL)
+	a.jwks = jwk.NewCachedSet(resource)
 	return nil
 }
 
@@ -284,10 +387,12 @@ func (a *AzureEventGrid) requestHandler(handler bindings.Handler) fasthttp.Reque
 			return
 		}
 
-		// Validate the Authorization header
-		authorizationHeader := string(ctx.Request.Header.Peek("authorization"))
-		// Note that ctx is a fasthttp context so it's actually tied to the server's lifecycle and not the request's
-		if !a.validateAuthHeader(ctx, authorizationHeader) {
+		// Options requests (webhook validation handshake) don't require authentication
+		// Azure Event Grid sends options requests without authorization header during initial validation
+		if method == http.MethodOptions {
+			// Skip authentication for options requests
+		} else if !a.validateAuthHeader(ctx) {
+			// Note that ctx is a fasthttp context so it's actually tied to the server's lifecycle and not the request's
 			ctx.Response.Header.SetStatusCode(http.StatusUnauthorized)
 			_, err = ctx.Response.BodyWriter().Write([]byte("401 Unauthorized"))
 			if err != nil {
@@ -538,6 +643,6 @@ func (a *AzureEventGrid) subscriptionNeedsUpdating(res armeventgrid.EventSubscri
 // GetComponentMetadata returns the metadata of the component.
 func (a *AzureEventGrid) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := azureEventGridMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.BindingType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.BindingType)
 	return
 }

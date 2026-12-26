@@ -16,6 +16,7 @@ package redis
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"strings"
 	"time"
 
@@ -83,7 +84,7 @@ func (c v9Client) Del(ctx context.Context, keys ...string) error {
 func (c v9Client) ConfigurationSubscribe(ctx context.Context, args *ConfigurationSubscribeArgs) {
 	// enable notify-keyspace-events by redis Set command
 	// only subscribe to generic and string keyspace events
-	c.DoWrite(ctx, "CONFIG", "SET", "notify-keyspace-events", "Kg$xe")
+	_ = c.DoWrite(ctx, "CONFIG", "SET", "notify-keyspace-events", "Kg$xe") //nolint:errcheck // legacy behavior preserved
 
 	var p *v9.PubSub
 	if args.IsAllKeysChannel {
@@ -106,8 +107,8 @@ func (c v9Client) Get(ctx context.Context, key string) (string, error) {
 	return c.client.Get(ctx, key).Result()
 }
 
-func (c v9Client) GetNilValueError() RedisError {
-	return RedisError(v9.Nil.Error())
+func (c v9Client) IsNilValueError(err error) bool {
+	return errors.Is(err, v9.Nil)
 }
 
 func (c v9Client) Context() context.Context {
@@ -205,13 +206,18 @@ func (c v9Client) XAck(ctx context.Context, stream string, group string, message
 }
 
 func (c v9Client) XReadGroupResult(ctx context.Context, group string, consumer string, streams []string, count int64, block time.Duration) ([]RedisXStream, error) {
-	var readCtx context.Context
+	readCtx := ctx
 	if c.readTimeout > 0 {
-		timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(c.readTimeout))
+		// A blocking read is answered by the server after up to `block`, so the deadline has to
+		// cover that wait plus the read timeout. A deadline of just readTimeout expires together
+		// with BLOCK and turns an idle read into an i/o timeout.
+		timeout := time.Duration(c.readTimeout)
+		if block > 0 {
+			timeout += block
+		}
+		timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		readCtx = timeoutCtx
-	} else {
-		readCtx = ctx
 	}
 	res, err := c.client.XReadGroup(readCtx,
 		&v9.XReadGroupArgs{
@@ -268,6 +274,25 @@ func (c v9Client) XPendingExtResult(ctx context.Context, stream string, group st
 	return redisXPendingExts, nil
 }
 
+func (c v9Client) XClaimJustIDResult(ctx context.Context, stream string, group string, consumer string, minIdleTime time.Duration, messageIDs []string) ([]string, error) {
+	var readCtx context.Context
+	if c.readTimeout > 0 {
+		timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(c.readTimeout))
+		defer cancel()
+		readCtx = timeoutCtx
+	} else {
+		readCtx = ctx
+	}
+
+	return c.client.XClaimJustID(readCtx, &v9.XClaimArgs{
+		Stream:   stream,
+		Group:    group,
+		Consumer: consumer,
+		MinIdle:  minIdleTime,
+		Messages: messageIDs,
+	}).Result()
+}
+
 func (c v9Client) XClaimResult(ctx context.Context, stream string, group string, consumer string, minIdleTime time.Duration, messageIDs []string) ([]RedisXMessage, error) {
 	var readCtx context.Context
 	if c.readTimeout > 0 {
@@ -291,7 +316,10 @@ func (c v9Client) XClaimResult(ctx context.Context, stream string, group string,
 	// convert res to []RedisXMessage
 	redisXMessages := make([]RedisXMessage, len(res))
 	for i, xMessage := range res {
-		redisXMessages[i] = RedisXMessage(xMessage)
+		redisXMessages[i] = RedisXMessage{
+			ID:     xMessage.ID,
+			Values: xMessage.Values,
+		}
 	}
 
 	return redisXMessages, nil
@@ -314,12 +342,6 @@ func (c v9Client) TTLResult(ctx context.Context, key string) (time.Duration, err
 		writeCtx = ctx
 	}
 	return c.client.TTL(writeCtx, key).Result()
-}
-
-func (c v9Client) AuthACL(ctx context.Context, username, password string) error {
-	pipeline := c.client.Pipeline()
-	statusCmd := pipeline.AuthACL(ctx, username, password)
-	return statusCmd.Err()
 }
 
 func newV9FailoverClient(s *Settings) (RedisClient, error) {
@@ -347,11 +369,12 @@ func newV9FailoverClient(s *Settings) (RedisClient, error) {
 		ConnMaxIdleTime:       time.Duration(s.IdleTimeout),
 		ContextTimeoutEnabled: true,
 	}
+	opts.CredentialsProviderContext = s.credentialsProvider()
 
 	/* #nosec */
 	if s.EnableTLS {
 		opts.TLSConfig = &tls.Config{
-			InsecureSkipVerify: s.EnableTLS,
+			InsecureSkipVerify: s.InsecureSkipTLSVerify,
 		}
 		err := s.SetCertificate(func(cert *tls.Certificate) {
 			opts.TLSConfig.Certificates = []tls.Certificate{*cert}
@@ -361,9 +384,12 @@ func newV9FailoverClient(s *Settings) (RedisClient, error) {
 		}
 	}
 
-	if s.RedisType == ClusterType {
+	// If multiple sentinel addresses are provided, split them regardless of RedisType.
+	if strings.Contains(s.Host, ",") {
 		opts.SentinelAddrs = strings.Split(s.Host, ",")
+	}
 
+	if s.RedisType == ClusterType {
 		return v9Client{
 			client:       v9.NewFailoverClusterClient(opts),
 			readTimeout:  s.ReadTimeout,
@@ -403,11 +429,12 @@ func newV9Client(s *Settings) (RedisClient, error) {
 			ConnMaxIdleTime:       time.Duration(s.IdleTimeout),
 			ContextTimeoutEnabled: true,
 		}
+		options.CredentialsProviderContext = s.credentialsProvider()
 		/* #nosec */
 		if s.EnableTLS {
 			/* #nosec */
 			options.TLSConfig = &tls.Config{
-				InsecureSkipVerify: s.EnableTLS,
+				InsecureSkipVerify: s.InsecureSkipTLSVerify,
 			}
 			err := s.SetCertificate(func(cert *tls.Certificate) {
 				options.TLSConfig.Certificates = []tls.Certificate{*cert}
@@ -443,11 +470,12 @@ func newV9Client(s *Settings) (RedisClient, error) {
 		ConnMaxIdleTime:       time.Duration(s.IdleTimeout),
 		ContextTimeoutEnabled: true,
 	}
+	options.CredentialsProviderContext = s.credentialsProvider()
 
 	if s.EnableTLS {
 		/* #nosec */
 		options.TLSConfig = &tls.Config{
-			InsecureSkipVerify: s.EnableTLS,
+			InsecureSkipVerify: s.InsecureSkipTLSVerify,
 		}
 		err := s.SetCertificate(func(cert *tls.Certificate) {
 			options.TLSConfig.Certificates = []tls.Certificate{*cert}

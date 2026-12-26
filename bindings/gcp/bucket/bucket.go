@@ -47,8 +47,9 @@ const (
 	metadataEncodeBase64 = "encodeBase64"
 	metadataSignTTL      = "signTTL"
 
-	metadataKey = "key"
-	maxResults  = 1000
+	metadataContentType = "contentType"
+	metadataKey         = "key"
+	maxResults          = 1000
 
 	metadataKeyBC    = "name"
 	signOperation    = "sign"
@@ -77,6 +78,7 @@ type gcpMetadata struct {
 	TokenURI            string `json:"token_uri" mapstructure:"tokenURI" mdignore:"true" mapstructurealiases:"token_uri"`
 	AuthProviderCertURL string `json:"auth_provider_x509_cert_url" mapstructure:"authProviderX509CertURL" mdignore:"true" mapstructurealiases:"auth_provider_x509_cert_url"`
 	ClientCertURL       string `json:"client_x509_cert_url" mapstructure:"clientX509CertURL" mdignore:"true" mapstructurealiases:"client_x509_cert_url"`
+	ContentType         string `json:"contentType,omitempty" mapstructure:"contentType"`
 
 	Bucket       string `json:"bucket" mapstructure:"bucket"`
 	DecodeBase64 bool   `json:"decodeBase64,string" mapstructure:"decodeBase64"`
@@ -140,7 +142,7 @@ func (g *GCPStorage) getClient(ctx context.Context, m *gcpMetadata) (*storage.Cl
 			return nil, err
 		}
 
-		clientOptions := option.WithCredentialsJSON(b)
+		clientOptions := option.WithCredentialsJSON(b) //nolint:staticcheck // SA1019: deprecated by the google.golang.org/api update. Kept to avoid a behavior change in a dependency-only update.
 		client, err = storage.NewClient(ctx, clientOptions)
 		if err != nil {
 			return nil, err
@@ -233,6 +235,12 @@ func (g *GCPStorage) create(ctx context.Context, req *bindings.InvokeRequest) (*
 	}
 
 	h := g.client.Bucket(g.metadata.Bucket).Object(name).NewWriter(ctx)
+
+	// Set content type if provided
+	if metadata.ContentType != "" {
+		h.ContentType = metadata.ContentType
+	}
+
 	// Cannot do `defer h.Close()` as Close() will flush the bytes and need to have error handling.
 	if _, err = io.Copy(h, r); err != nil {
 		cerr := h.Close()
@@ -378,9 +386,15 @@ func (metadata gcpMetadata) mergeWithRequestMetadata(req *bindings.InvokeRequest
 	if val, ok := req.Metadata[metadataEncodeBase64]; ok && val != "" {
 		merged.EncodeBase64 = strings.IsTruthy(val)
 	}
+
 	if val, ok := req.Metadata[metadataSignTTL]; ok && val != "" {
 		merged.SignTTL = val
 	}
+
+	if val, ok := req.Metadata[metadataContentType]; ok && val != "" {
+		merged.ContentType = val
+	}
+
 	return merged, nil
 }
 
@@ -397,7 +411,7 @@ func (g *GCPStorage) handleBackwardCompatibilityForMetadata(metadata map[string]
 // GetComponentMetadata returns the metadata of the component.
 func (g *GCPStorage) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 	metadataStruct := gcpMetadata{}
-	metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.BindingType)
+	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.BindingType)
 	return
 }
 
@@ -532,6 +546,31 @@ func (g *GCPStorage) bulkGet(ctx context.Context, req *bindings.InvokeRequest) (
 
 type movePayload struct {
 	DestinationBucket string `json:"destinationBucket"`
+	DestinationKey    string `json:"destinationKey"`
+}
+
+// resolveCopyDestination validates that at least one of destBucket or destKey was
+// explicitly provided by the caller, then fills in any missing defaults:
+//   - destBucket defaults to configuredBucket when empty
+//   - destKey defaults to srcKey when empty
+//
+// It returns an error only when both were absent (empty string == not provided).
+func resolveCopyDestination(destBucket, destKey, srcKey, configuredBucket string) (bucket, key string, err error) {
+	destBucketProvided := destBucket != ""
+	destKeyProvided := destKey != ""
+
+	if !destBucketProvided && !destKeyProvided {
+		return "", "", errors.New("gcp bucket binding error: copy/move requires at least one of destinationBucket or destinationKey (omitting both resolves the destination to the source object, which rewrites it for copy and deletes it for move)")
+	}
+
+	if !destBucketProvided {
+		destBucket = configuredBucket
+	}
+	if !destKeyProvided {
+		destKey = srcKey
+	}
+
+	return destBucket, destKey, nil
 }
 
 func (g *GCPStorage) move(ctx context.Context, req *bindings.InvokeRequest) (*bindings.InvokeResponse, error) {
@@ -543,17 +582,21 @@ func (g *GCPStorage) move(ctx context.Context, req *bindings.InvokeRequest) (*bi
 	}
 
 	var payload movePayload
-	err := json.Unmarshal(req.Data, &payload)
-	if err != nil {
-		return nil, errors.New("gcp bucket binding error: invalid move payload")
+	if err := json.Unmarshal(req.Data, &payload); err != nil {
+		return nil, fmt.Errorf("gcp bucket binding error: invalid move payload: %w", err)
 	}
 
-	if payload.DestinationBucket == "" {
-		return nil, errors.New("gcp bucket binding error: required 'destinationBucket' missing")
+	destBucket, destKey, err := resolveCopyDestination(payload.DestinationBucket, payload.DestinationKey, key, g.metadata.Bucket)
+	if err != nil {
+		return nil, err
+	}
+
+	if destBucket == g.metadata.Bucket && destKey == key {
+		return nil, fmt.Errorf("gcp bucket binding error: move destination %s/%s is the same as the source — move would delete the source object", destBucket, destKey)
 	}
 
 	src := g.client.Bucket(g.metadata.Bucket).Object(key)
-	dst := g.client.Bucket(payload.DestinationBucket).Object(key)
+	dst := g.client.Bucket(destBucket).Object(destKey)
 	if _, err := dst.CopierFrom(src).Run(ctx); err != nil {
 		return nil, fmt.Errorf("gcp bucket binding error while copying object: %w", err)
 	}
@@ -563,7 +606,7 @@ func (g *GCPStorage) move(ctx context.Context, req *bindings.InvokeRequest) (*bi
 	}
 
 	return &bindings.InvokeResponse{
-		Data: []byte(fmt.Sprintf("object %s moved to %s", key, payload.DestinationBucket)),
+		Data: []byte(fmt.Sprintf("object %s moved to %s/%s", key, destBucket, destKey)),
 	}, nil
 }
 
@@ -606,6 +649,7 @@ func (g *GCPStorage) rename(ctx context.Context, req *bindings.InvokeRequest) (*
 
 type copyPayload struct {
 	DestinationBucket string `json:"destinationBucket"`
+	DestinationKey    string `json:"destinationKey"`
 }
 
 func (g *GCPStorage) copy(ctx context.Context, req *bindings.InvokeRequest) (*bindings.InvokeResponse, error) {
@@ -617,22 +661,24 @@ func (g *GCPStorage) copy(ctx context.Context, req *bindings.InvokeRequest) (*bi
 	}
 
 	var payload copyPayload
-	err := json.Unmarshal(req.Data, &payload)
+	if err := json.Unmarshal(req.Data, &payload); err != nil {
+		return nil, fmt.Errorf("gcp bucket binding error: invalid copy payload: %w", err)
+	}
+
+	destBucket, destKey, err := resolveCopyDestination(payload.DestinationBucket, payload.DestinationKey, key, g.metadata.Bucket)
 	if err != nil {
-		return nil, errors.New("gcp bucket binding error: invalid copy payload")
+		return nil, err
 	}
 
-	if payload.DestinationBucket == "" {
-		return nil, errors.New("gcp bucket binding error: required 'destinationBucket' missing")
-	}
-
+	// Unlike move, copy has no source==destination guard: copying an object onto
+	// itself is a valid GCS operation that creates a new object generation.
 	src := g.client.Bucket(g.metadata.Bucket).Object(key)
-	dst := g.client.Bucket(payload.DestinationBucket).Object(key)
+	dst := g.client.Bucket(destBucket).Object(destKey)
 	if _, err := dst.CopierFrom(src).Run(ctx); err != nil {
 		return nil, fmt.Errorf("gcp bucket binding error while copying object: %w", err)
 	}
 
 	return &bindings.InvokeResponse{
-		Data: []byte(fmt.Sprintf("object %s copied to %s", key, payload.DestinationBucket)),
+		Data: []byte(fmt.Sprintf("object %s copied to %s/%s", key, destBucket, destKey)),
 	}, nil
 }

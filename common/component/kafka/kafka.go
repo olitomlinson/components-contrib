@@ -26,10 +26,12 @@ import (
 	"time"
 
 	"github.com/IBM/sarama"
+	aws2 "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/linkedin/goavro/v2"
 	"github.com/riferrei/srclient"
 
-	awsAuth "github.com/dapr/components-contrib/common/authentication/aws"
+	"github.com/dapr/components-contrib/common/aws"
+	awsAuth "github.com/dapr/components-contrib/common/aws/auth"
 	"github.com/dapr/components-contrib/pubsub"
 	"github.com/dapr/kit/logger"
 	kitmd "github.com/dapr/kit/metadata"
@@ -42,18 +44,48 @@ type Kafka struct {
 	mockConsumerGroup sarama.ConsumerGroup
 	mockProducer      sarama.SyncProducer
 	clients           *clients
+	// clientsLock guards the client pair: creating it, invalidating the
+	// producer after a fatal transaction error, and detaching either client
+	// during teardown. Every read of the pair takes it too — the paths that
+	// hold only subscribeLock go through currentConsumerGroup.
+	clientsLock sync.Mutex
+	awsClients  *AwsClients
 
-	maxMessageBytes int
-	consumerGroup   string
-	brokers         []string
-	logger          logger.Logger
-	authType        string
-	saslUsername    string
-	saslPassword    string
-	initialOffset   int64
-	config          *sarama.Config
-	escapeHeaders   bool
-	awsAuthProvider awsAuth.Provider
+	consumerGroup string
+	brokers       []string
+	logger        logger.Logger
+	authType      string
+	saslUsername  string
+	saslPassword  string
+	initialOffset int64
+	config        *sarama.Config
+	escapeHeaders bool
+
+	producerConfig ProducerConfig
+	// txnMu serializes transactional publishes: a sarama producer supports a
+	// single open transaction at a time.
+	txnMu sync.Mutex
+
+	// Consume-transform-produce transactions (consumerTransactionsEnabled).
+	consumerTxnEnabled bool
+	// txnIDPrefix is the resolved prefix for claim producers'
+	// transactional.id.
+	txnIDPrefix string
+	// txnSessions maps a delivery's transaction token to its open
+	// transaction so publishes carrying the token can join it.
+	txnSessions   map[string]*txnSession
+	txnSessionsMu sync.RWMutex
+	// claimProducerFactory is a test seam for creating claim producers
+	// without a broker; nil means GetSyncProducer.
+	claimProducerFactory func(pc ProducerConfig) (sarama.SyncProducer, error)
+
+	// offsetCommitter is a test seam for committing one partition's offset;
+	// nil uses the broker.
+	offsetCommitter func(producer sarama.SyncProducer, group string, generation int32, memberID string, message *sarama.ConsumerMessage) error
+
+	// committedOffsetFetcher is a test seam for reading the consumer group's
+	// committed offset; nil uses the broker.
+	committedOffsetFetcher func(producer sarama.SyncProducer, group, topic string, partition int32) (int64, error)
 
 	subscribeTopics TopicHandlerConfig
 	subscribeLock   sync.Mutex
@@ -71,6 +103,19 @@ type Kafka struct {
 	latestSchemaCacheWriteLock sync.RWMutex
 	latestSchemaCacheReadLock  sync.Mutex
 
+	// Whether to encode/decode Avro into Avro JSON or standard JSON
+	useAvroJSON bool
+
+	// When true, decimal values are exchanged with the app as decimal strings
+	// (for example "40.20"). When false (default), they use the legacy goavro
+	// form: a JSON string holding the unscaled two's-complement bytes.
+	// The Avro binary encoding on the topic is the same in both modes.
+	enableAvroDecimalSpecCompliantEncoding bool
+
+	// deserializeCodecs caches goavro codecs keyed by schema registry ID.
+	// Schema IDs are immutable, so entries never need invalidation.
+	deserializeCodecs sync.Map // map[int]*goavro.Codec
+
 	// used for background logic that cannot use the context passed to the Init function
 	internalContext       context.Context
 	internalContextCancel func()
@@ -84,6 +129,7 @@ type Kafka struct {
 	consumeRetryInterval       time.Duration
 
 	excludeHeaderMetaRegex *regexp.Regexp
+	awsConfig              *aws2.Config
 }
 
 type SchemaType int
@@ -155,13 +201,29 @@ func (k *Kafka) Init(ctx context.Context, metadata map[string]string) error {
 	config.Consumer.Fetch.Default = meta.consumerFetchDefault
 	config.Consumer.Group.Heartbeat.Interval = meta.HeartbeatInterval
 	config.Consumer.Group.Session.Timeout = meta.SessionTimeout
+	config.Consumer.IsolationLevel = meta.internalConsumerIsolationLevel
+	if meta.ConsumerTransactionsEnabled {
+		// Offsets commit either inside the delivery's transaction or via an
+		// explicit synchronous commit (record-less deliveries). Autocommit is
+		// disabled so a stale background commit of a marked offset can never
+		// regress a transactional offset commit.
+		config.Consumer.Offsets.AutoCommit.Enable = false
+	}
 	k.initConsumerGroupRebalanceStrategy(config, metadata)
 	config.ChannelBufferSize = meta.channelBufferSize
 
 	config.Producer.Compression = meta.internalCompression
+	config.Producer.Partitioner = newDaprPartitioner
 
 	config.Net.KeepAlive = meta.ClientConnectionKeepAliveInterval
 	config.Metadata.RefreshFrequency = meta.ClientConnectionTopicMetadataRefreshInterval
+
+	// Apply tunable Net timeouts. These bound the initial dial and
+	// subsequent I/O so Init() cannot block indefinitely on unreachable brokers.
+	config.Net.DialTimeout = meta.DialTimeout
+	config.Net.ReadTimeout = meta.ReadTimeout
+	config.Net.WriteTimeout = meta.WriteTimeout
+	config.Metadata.Timeout = meta.MetadataTimeout
 
 	if meta.ClientID != "" {
 		config.ClientID = meta.ClientID
@@ -176,6 +238,12 @@ func (k *Kafka) Init(ctx context.Context, metadata map[string]string) error {
 	case oidcAuthType:
 		k.logger.Info("Configuring SASL OAuth2/OIDC authentication")
 		err = updateOidcAuthInfo(config, meta)
+		if err != nil {
+			return err
+		}
+	case oidcPrivateKeyJWTAuthType:
+		k.logger.Info("Configuring SASL OAuth2/OIDC authentication with private key JWT")
+		err = updateOidcPrivateKeyJWTAuthInfo(config, meta)
 		if err != nil {
 			return err
 		}
@@ -194,47 +262,63 @@ func (k *Kafka) Init(ctx context.Context, metadata map[string]string) error {
 		// already handled in updateTLSConfig
 	case awsIAMAuthType:
 		k.logger.Info("Configuring AWS IAM authentication")
-		kafkaIAM, validateErr := k.ValidateAWS(metadata)
+		opts, validateErr := k.ValidateAWS(metadata)
 		if validateErr != nil {
 			return fmt.Errorf("failed to validate AWS IAM authentication fields: %w", validateErr)
 		}
-		opts := awsAuth.Options{
-			Logger:        k.logger,
-			Properties:    metadata,
-			Region:        kafkaIAM.Region,
-			Endpoint:      "",
-			AccessKey:     kafkaIAM.AccessKey,
-			SecretKey:     kafkaIAM.SecretKey,
-			SessionToken:  kafkaIAM.SessionToken,
-			AssumeRoleARN: kafkaIAM.IamRoleArn,
-			SessionName:   kafkaIAM.StsSessionName,
+
+		awsConfig, configErr := aws.NewConfig(ctx, opts)
+		if configErr != nil {
+			return configErr
 		}
-		var provider awsAuth.Provider
-		provider, err = awsAuth.NewProvider(ctx, opts, awsAuth.GetConfig(opts))
-		if err != nil {
-			return err
-		}
-		k.awsAuthProvider = provider
+
+		k.awsConfig = &awsConfig
 	}
 
 	k.config = config
+	k.producerConfig = ProducerConfig{
+		RequiredAcks:        meta.internalProducerRequiredAcks,
+		RetryMax:            meta.ProducerRetryMax,
+		MaxMessageBytes:     meta.MaxMessageBytes,
+		TransactionsEnabled: meta.ProducerTransactionsEnabled,
+		TransactionTimeout:  meta.TransactionTimeout,
+	}
+	if meta.ProducerTransactionsEnabled {
+		k.producerConfig.TransactionalID = buildTransactionalID(meta.TransactionalIDPrefix, meta.ClientID, meta.ConsumerGroup)
+		k.logger.Infof("Kafka producer transactions enabled with transactional.id '%s'; publishes are serialized per transaction", k.producerConfig.TransactionalID)
+	}
+	k.consumerTxnEnabled = meta.ConsumerTransactionsEnabled
+	if meta.ConsumerTransactionsEnabled {
+		k.txnIDPrefix = resolveTxnIDPrefix(meta.TransactionalIDPrefix, meta.ClientID)
+		k.txnSessions = make(map[string]*txnSession)
+		k.logger.Infof("Kafka consumer transactions enabled: deliveries are processed in transactions with read_committed isolation (transactional.id prefix '%s-%s'), and publishes carrying the delivery's transaction token join them", k.txnIDPrefix, k.consumerGroup)
+	}
 	sarama.Logger = SaramaLogBridge{daprLogger: k.logger}
-	k.maxMessageBytes = meta.MaxMessageBytes
 
 	// Default retry configuration is used if no
 	// backOff properties are set.
 	if rerr := retry.DecodeConfigWithPrefix(
 		&k.backOffConfig,
 		metadata,
-		"backOff"); rerr != nil {
+		"backOff",
+	); rerr != nil {
 		return rerr
 	}
 	k.consumeRetryEnabled = meta.ConsumeRetryEnabled
 	k.consumeRetryInterval = meta.ConsumeRetryInterval
-
 	if meta.SchemaRegistryURL != "" {
 		k.logger.Infof("Schema registry URL '%s' provided. Configuring the Schema Registry client.", meta.SchemaRegistryURL)
+		// Do not enable srclient codec creation: we build codecs ourselves in
+		// getCodec so UseAvroJSON / decimal options are applied consistently.
+		// CodecCreationEnabled defaults to false in srclient.
 		k.srClient = srclient.CreateSchemaRegistryClient(meta.SchemaRegistryURL)
+		k.useAvroJSON = meta.UseAvroJSON
+		k.enableAvroDecimalSpecCompliantEncoding = meta.EnableAvroDecimalSpecCompliantEncoding
+		// goavro v2.15.0 only exposes CodecOption via NewCodecWithOptions (Avro JSON).
+		// Standard JSON Full WithOptions is tracked in https://github.com/linkedin/goavro/pull/315.
+		if meta.EnableAvroDecimalSpecCompliantEncoding && !meta.UseAvroJSON {
+			return errors.New("enableAvroDecimalSpecCompliantEncoding requires useAvroJSON=true")
+		}
 		// Empty password is a possibility
 		if meta.SchemaRegistryAPIKey != "" {
 			k.srClient.SetCredentials(meta.SchemaRegistryAPIKey, meta.SchemaRegistryAPISecret)
@@ -287,7 +371,7 @@ func (k *Kafka) initConsumerGroupRebalanceStrategy(config *sarama.Config, metada
 	k.logger.Infof("Consumer group rebalance strategy set to '%s'", config.Consumer.Group.Rebalance.GroupStrategies[0].Name())
 }
 
-func (k *Kafka) ValidateAWS(metadata map[string]string) (*awsAuth.DeprecatedKafkaIAM, error) {
+func (k *Kafka) ValidateAWS(metadata map[string]string) (awsAuth.Options, error) {
 	const defaultSessionName = "DaprDefaultSession"
 	// This is needed as we remove the aws prefixed fields to use the builtin AWS profile fields instead.
 	region := awsAuth.Coalesce(metadata["region"], metadata["awsRegion"])
@@ -298,20 +382,76 @@ func (k *Kafka) ValidateAWS(metadata map[string]string) (*awsAuth.DeprecatedKafk
 	token := awsAuth.Coalesce(metadata["sessionToken"], metadata["awsSessionToken"])
 
 	if region == "" {
-		return nil, errors.New("metadata property AWSRegion is missing")
+		return awsAuth.Options{}, errors.New("metadata property AWSRegion is missing")
 	}
 
-	return &awsAuth.DeprecatedKafkaIAM{
-		Region:         region,
-		AccessKey:      accessKey,
-		SecretKey:      secretKey,
-		IamRoleArn:     role,
-		StsSessionName: session,
-		SessionToken:   token,
+	return awsAuth.Options{
+		Logger:                k.logger,
+		Region:                region,
+		AccessKey:             accessKey,
+		SecretKey:             secretKey,
+		AssumeRoleArn:         role,
+		AssumeRoleSessionName: session,
+		SessionToken:          token,
+		TrustAnchorArn:        metadata["trustAnchorArn"],
+		TrustProfileArn:       metadata["trustProfileArn"],
+		Properties:            metadata,
 	}, nil
 }
 
+// currentConsumerGroup returns the cached consumer group, read under
+// clientsLock. Close detaches the field under that lock, so every reader has
+// to take it too: reading a two-word interface value while it is being
+// written is a data race, and a torn read would leave PauseAll running on a
+// nil group. The callers hold subscribeLock, which does not exclude the
+// detach; Close releases subscribeLock before taking clientsLock, so the
+// order stays subscribeLock then clientsLock everywhere.
+func (k *Kafka) currentConsumerGroup() sarama.ConsumerGroup {
+	k.clientsLock.Lock()
+	defer k.clientsLock.Unlock()
+	if k.clients == nil {
+		return nil
+	}
+	return k.clients.consumerGroup
+}
+
+// Pause stops fetching new messages from the broker for all active
+// subscriptions on this component. The Sarama session and partition
+// assignments are preserved so messages already buffered in claim queues can
+// still be processed by handlers. Idempotent.
+func (k *Kafka) Pause(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	k.subscribeLock.Lock()
+	defer k.subscribeLock.Unlock()
+	if cg := k.currentConsumerGroup(); cg != nil {
+		k.logger.Debugf("Pausing all subscriptions")
+		cg.PauseAll()
+	}
+	return nil
+}
+
+// Resume resumes fetching new messages from the broker for all active
+// subscriptions on this component. Idempotent.
+func (k *Kafka) Resume(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	k.subscribeLock.Lock()
+	defer k.subscribeLock.Unlock()
+	if cg := k.currentConsumerGroup(); cg != nil {
+		k.logger.Debugf("Resuming all subscriptions")
+		cg.ResumeAll()
+	}
+	return nil
+}
+
 func (k *Kafka) Close() error {
+	// These Waits run after the body below has finished the teardown: a
+	// handler blocked in withPublishTxn only drains once the closed check
+	// rejects its publish, so the Waits must not run while the body could
+	// still be holding txnMu or clientsLock.
 	defer k.wg.Wait()
 	defer k.consumerWG.Wait()
 
@@ -330,19 +470,57 @@ func (k *Kafka) Close() error {
 		}
 		k.subscribeLock.Unlock()
 
-		if k.clients != nil {
-			if k.clients.producer != nil {
-				errs[0] = k.clients.producer.Close()
+		// Consumer group FIRST. Closing the group promptly triggers an
+		// immediate Kafka rebalance so peers take over this instance's
+		// partitions without waiting out the session timeout (the contract
+		// fixed once in dapr/components-contrib#3907). This must never wait
+		// on txnMu: a wedged transactional publish or a producer-recreation
+		// dial can hold it for minutes.
+		//
+		// clientsLock only guards the field swap; the Close() call itself
+		// runs outside it. sarama's ConsumerGroup.Close() blocks until every
+		// in-flight handler returns, and a handler mid-publish needs
+		// clientsLock (latestClients) — closing under the lock would
+		// deadlock shutdown. Same reason the group closes before the
+		// producer: draining handlers may still be publishing.
+		var cg sarama.ConsumerGroup
+		k.clientsLock.Lock()
+		if k.clients != nil && k.clients.consumerGroup != nil {
+			cg = k.clients.consumerGroup
+			k.clients.consumerGroup = nil
+		}
+		k.clientsLock.Unlock()
+		if cg != nil {
+			errs[1] = cg.Close()
+		}
+
+		// Producer second, only if no transactional publish holds txnMu.
+		// Closing under a live transactional send would panic (send on a
+		// closed channel); blocking would violate the shutdown bound above.
+		if k.txnMu.TryLock() {
+			var p sarama.SyncProducer
+			k.clientsLock.Lock()
+			if k.clients != nil && k.clients.producer != nil {
+				p = k.clients.producer
 				k.clients.producer = nil
 			}
-			if k.clients.consumerGroup != nil {
-				errs[1] = k.clients.consumerGroup.Close()
-				k.clients.consumerGroup = nil
+			k.clientsLock.Unlock()
+			if p != nil {
+				errs[0] = p.Close()
 			}
-		}
-		if k.awsAuthProvider != nil {
-			errs[2] = k.awsAuthProvider.Close()
-			k.awsAuthProvider = nil
+			k.txnMu.Unlock()
+		} else {
+			// Contended: hand the close to a goroutine that waits the
+			// in-flight publish out. Close() must not block on it, and it
+			// must not be abandoned either — Close() also runs on component
+			// reload, with the process carrying on afterwards, so an
+			// abandoned producer leaks its client, metadata goroutine and
+			// broker connections for the remaining process lifetime.
+			// Deliberately not tracked by k.wg: the deferred Waits above
+			// would turn this back into a blocking shutdown. Its close error
+			// can only be logged, since Close() has already returned.
+			k.logger.Debugf("Kafka producer close deferred: a transactional publish was in flight during Close")
+			go k.closeProducerWhenIdle()
 		}
 	}
 
@@ -376,9 +554,7 @@ func (k *Kafka) DeserializeValue(message *sarama.ConsumerMessage, config Subscri
 		if err != nil {
 			return nil, err
 		}
-		// The data coming through is standard JSON. The version currently supported by srclient doesn't support this yet
-		// Use this specific codec instead.
-		codec, err := goavro.NewCodecForStandardJSONFull(schema.Schema())
+		codec, err := k.getDeserializeCodec(schema)
 		if err != nil {
 			return nil, err
 		}
@@ -417,24 +593,24 @@ func (k *Kafka) getLatestSchema(topic string) (*srclient.Schema, *goavro.Codec, 
 		if errSchema != nil {
 			return nil, nil, errSchema
 		}
-		// New JSON standard serialization/Deserialization is not integrated in srclient yet.
-		// Since standard json is passed from dapr, it is needed.
-		codec, errCodec := goavro.NewCodecForStandardJSONFull(schema.Schema())
+
+		codec, errCodec := k.getCodec(schema)
 		if errCodec != nil {
 			return nil, nil, errCodec
 		}
+		defer k.latestSchemaCacheWriteLock.Unlock()
 		k.latestSchemaCacheWriteLock.Lock()
 		k.latestSchemaCache[subject] = SchemaCacheEntry{schema: schema, codec: codec, expirationTime: time.Now().Add(k.latestSchemaCacheTTL)}
-		k.latestSchemaCacheWriteLock.Unlock()
+
 		return schema, codec, nil
 	}
 	schema, err := srClient.GetLatestSchema(getSchemaSubject(topic))
 	if err != nil {
 		return nil, nil, err
 	}
-	codec, err := goavro.NewCodecForStandardJSONFull(schema.Schema())
-	if err != nil {
-		return nil, nil, err
+	codec, errCodec := k.getCodec(schema)
+	if errCodec != nil {
+		return nil, nil, errCodec
 	}
 
 	return schema, codec, nil
@@ -446,6 +622,34 @@ func (k *Kafka) getSchemaRegistyClient() (srclient.ISchemaRegistryClient, error)
 	}
 
 	return k.srClient, nil
+}
+
+func (k *Kafka) getDeserializeCodec(schema *srclient.Schema) (*goavro.Codec, error) {
+	if c, ok := k.deserializeCodecs.Load(schema.ID()); ok {
+		return c.(*goavro.Codec), nil
+	}
+	codec, err := k.getCodec(schema)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := k.deserializeCodecs.LoadOrStore(schema.ID(), codec)
+	return actual.(*goavro.Codec), nil
+}
+
+func (k *Kafka) getCodec(schema *srclient.Schema) (*goavro.Codec, error) {
+	// The data coming through is either Avro JSON or standard JSON.
+	// Build codecs ourselves (not schema.Codec()) so UseAvroJSON / decimal
+	// options are applied, and to avoid goavro codec state mutation issues
+	// (https://github.com/linkedin/goavro/issues/299).
+	if k.useAvroJSON {
+		return goavro.NewCodecWithOptions(schema.Schema(), &goavro.CodecOption{
+			EnableStringNull:                         true,
+			EnableDecimalBinarySpecCompliantEncoding: k.enableAvroDecimalSpecCompliantEncoding,
+		})
+	}
+	// Standard JSON Full has no public WithOptions API in goavro v2.15.0
+	// (https://github.com/linkedin/goavro/pull/315), so decimal CodecOption is not applied here.
+	return goavro.NewCodecForStandardJSONFull(schema.Schema())
 }
 
 func (k *Kafka) SerializeValue(topic string, data []byte, metadata map[string]string) ([]byte, error) {

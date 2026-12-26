@@ -16,18 +16,22 @@ package conversation
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	kmeta "github.com/dapr/kit/metadata"
 )
 
 func TestLangchainMetadata(t *testing.T) {
 	t.Run("json marshaling with endpoint", func(t *testing.T) {
+		ttl := 10 * time.Minute
 		metadata := LangchainMetadata{
-			Key:      "test-key",
-			Model:    "gpt-4",
-			CacheTTL: "10m",
-			Endpoint: "https://custom-endpoint.example.com",
+			Key:              "test-key",
+			Model:            DefaultOpenAIModel,
+			ResponseCacheTTL: &ttl,
+			Endpoint:         "https://custom-endpoint.example.com",
 		}
 
 		bytes, err := json.Marshal(metadata)
@@ -39,7 +43,7 @@ func TestLangchainMetadata(t *testing.T) {
 
 		assert.Equal(t, metadata.Key, unmarshaled.Key)
 		assert.Equal(t, metadata.Model, unmarshaled.Model)
-		assert.Equal(t, metadata.CacheTTL, unmarshaled.CacheTTL)
+		assert.Equal(t, metadata.ResponseCacheTTL, unmarshaled.ResponseCacheTTL)
 		assert.Equal(t, metadata.Endpoint, unmarshaled.Endpoint)
 	})
 
@@ -52,5 +56,28 @@ func TestLangchainMetadata(t *testing.T) {
 
 		assert.Equal(t, "test-key", metadata.Key)
 		assert.Equal(t, "https://api.openai.com/v1", metadata.Endpoint)
+	})
+
+	t.Run("maxTokens decodes from string component metadata", func(t *testing.T) {
+		var metadata LangchainMetadata
+		err := kmeta.DecodeMetadata(map[string]string{"maxTokens": "2048"}, &metadata)
+		require.NoError(t, err)
+
+		require.NotNil(t, metadata.MaxTokens)
+		assert.Equal(t, int64(2048), *metadata.MaxTokens)
+	})
+
+	t.Run("absent maxTokens stays nil", func(t *testing.T) {
+		var metadata LangchainMetadata
+		err := kmeta.DecodeMetadata(map[string]string{"key": "test-key"}, &metadata)
+		require.NoError(t, err)
+
+		assert.Nil(t, metadata.MaxTokens)
+	})
+
+	t.Run("malformed maxTokens returns a decode error", func(t *testing.T) {
+		var metadata LangchainMetadata
+		err := kmeta.DecodeMetadata(map[string]string{"maxTokens": "not-a-number"}, &metadata)
+		require.Error(t, err)
 	})
 }

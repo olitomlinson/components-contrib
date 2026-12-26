@@ -15,20 +15,39 @@ const (
 	StaticProviderTypeStatic ProviderType = iota
 	StaticProviderTypeAssumeRole
 	X509ProviderType
+	WebIdentityProviderType
 	ProviderTypeUnknown // Or default
 )
+
+// EnvironmentSettings stores generic metadata.
+type EnvironmentSettings struct {
+	Metadata map[string]string
+}
+
+// NewEnvironmentSettings constructs a new EnvironmentSettings struct from
+// raw metadata.
+func NewEnvironmentSettings(md map[string]string) (EnvironmentSettings, error) {
+	es := EnvironmentSettings{
+		Metadata: md,
+	}
+	return es, nil
+}
 
 type Options struct {
 	Logger     logger.Logger
 	Properties map[string]string
 
-	Region          string `json:"region" mapstructure:"region" mapstructurealiases:"awsRegion"`
-	AccessKey       string `json:"accessKey" mapstructure:"accessKey"`
-	SecretKey       string `json:"secretKey" mapstructure:"secretKey"`
-	SessionToken    string `json:"sessionToken" mapstructure:"sessionToken"`
-	AssumeRoleArn   string `json:"assumeRoleArn" mapstructure:"assumeRoleArn"`
-	TrustAnchorArn  string `json:"trustAnchorArn" mapstructure:"trustAnchorArn"`
-	TrustProfileArn string `json:"trustProfileArn" mapstructure:"trustProfileArn"`
+	Region                string `json:"region" mapstructure:"region" mapstructurealiases:"awsRegion"`
+	AccessKey             string `json:"accessKey" mapstructure:"accessKey"`
+	SecretKey             string `json:"secretKey" mapstructure:"secretKey"`
+	SessionToken          string `json:"sessionToken" mapstructure:"sessionToken"`
+	AssumeRoleArn         string `json:"assumeRoleArn" mapstructure:"assumeRoleArn"`
+	AssumeRoleSessionName string `json:"assumeRoleSessionName" mapstructure:"assumeRoleSessionName"`
+	TrustAnchorArn        string `json:"trustAnchorArn" mapstructure:"trustAnchorArn"`
+	TrustProfileArn       string `json:"trustProfileArn" mapstructure:"trustProfileArn"`
+	// WebIdentityAudience, set together with AssumeRoleArn, assumes the role
+	// with a JWT SVID minted by the Dapr runtime for this audience.
+	WebIdentityAudience string `json:"webIdentityAudience" mapstructure:"webIdentityAudience"`
 
 	Endpoint string `json:"endpoint" mapstructure:"endpoint"`
 }
@@ -46,5 +65,19 @@ func NewCredentialProvider(ctx context.Context, opts Options, configOpts []func(
 	if isX509Auth(opts.Properties) {
 		return newAuthX509(ctx, opts)
 	}
+	if opts.AssumeRoleArn != "" && opts.WebIdentityAudience != "" {
+		return newAuthWebIdentity(ctx, opts, configOpts)
+	}
 	return newAuthStatic(ctx, opts, configOpts)
+}
+
+// Coalesce is a helper function to return the first non-empty string from the inputs
+// This helps us to migrate away from the deprecated duplicate aws auth profile metadata fields in Dapr 1.17.
+func Coalesce(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

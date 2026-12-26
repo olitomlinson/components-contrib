@@ -23,7 +23,7 @@ import (
 	"math/big"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 )
@@ -32,7 +32,7 @@ import (
 func KeyBundleToKey(bundle *azkeys.KeyBundle) (*contribCrypto.Key, error) {
 	if bundle == nil ||
 		bundle.Key == nil || bundle.Key.KID == nil ||
-		bundle.Attributes == nil || bundle.Attributes.Enabled == nil || *bundle.Attributes.Enabled == false {
+		bundle.Attributes == nil || bundle.Attributes.Enabled == nil || !*bundle.Attributes.Enabled {
 		return nil, errKeyNotFound
 	}
 
@@ -47,7 +47,7 @@ func KeyBundleToKey(bundle *azkeys.KeyBundle) (*contribCrypto.Key, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract public key as crypto.PublicKey: %w", err)
 	}
-	jwkObj, err := jwk.FromRaw(pk)
+	jwkObj, err := jwk.Import(pk)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create jwk.Key: %w", err)
 	}
@@ -118,14 +118,18 @@ func (key JSONWebKey) publicEC() (*ecdsa.PublicKey, error) {
 	if len(key.X) == 0 {
 		return nil, errors.New("property X is empty")
 	}
+	//nolint:staticcheck // SA1019: preserved for backwards compat; ParseUncompressedPublicKey would tighten validation
 	res.X = &big.Int{}
+	//nolint:staticcheck // SA1019: preserved for backwards compat
 	res.X.SetBytes(key.X)
 
 	// Y coordinate
 	if len(key.Y) == 0 {
 		return nil, errors.New("property Y is empty")
 	}
+	//nolint:staticcheck // SA1019: preserved for backwards compat
 	res.Y = &big.Int{}
+	//nolint:staticcheck // SA1019: preserved for backwards compat
 	res.Y.SetBytes(key.Y)
 
 	return res, nil

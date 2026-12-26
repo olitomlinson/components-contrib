@@ -114,14 +114,6 @@ func IsRawPayload(props map[string]string) (bool, error) {
 	return false, nil
 }
 
-func TryGetContentType(props map[string]string) (string, bool) {
-	if val, ok := props[ContentType]; ok && val != "" {
-		return val, true
-	}
-
-	return "", false
-}
-
 func TryGetQueryIndexName(props map[string]string) (string, bool) {
 	if val, ok := props[QueryIndexName]; ok && val != "" {
 		return val, true
@@ -157,8 +149,11 @@ const (
 	MiddlewareType         ComponentType = "middleware"
 	CryptoType             ComponentType = "crypto"
 	NameResolutionType     ComponentType = "nameresolution"
-	WorkflowType           ComponentType = "workflows"
 	ConversationType       ComponentType = "conversation"
+	SearchType             ComponentType = "search"
+	VectorType             ComponentType = "vector"
+	BinaryStoreType        ComponentType = "binarystore"
+	WorkflowType           ComponentType = "workflows"
 )
 
 // IsValid returns true if the component type is valid.
@@ -168,8 +163,9 @@ func (t ComponentType) IsValid() bool {
 		SecretStoreType, PubSubType,
 		LockStoreType, ConfigurationStoreType,
 		MiddlewareType, CryptoType,
-		NameResolutionType, WorkflowType,
-		ConversationType:
+		NameResolutionType,
+		ConversationType, SearchType, VectorType,
+		BinaryStoreType, WorkflowType:
 		return true
 	default:
 		return false
@@ -211,7 +207,7 @@ type MetadataMap map[string]MetadataField
 // This is used to generate metadata documentation for components.
 func GetMetadataInfoFromStructType(t reflect.Type, metadataMap *MetadataMap, componentType ComponentType) error {
 	// Return if not struct or pointer to struct.
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
@@ -270,7 +266,7 @@ func GetMetadataInfoFromStructType(t reflect.Type, metadataMap *MetadataMap, com
 		numTags := len(mapStructureTags)
 		if numTags > 1 && mapStructureTags[numTags-1] == "squash" && currentField.Anonymous {
 			// traverse embedded struct
-			GetMetadataInfoFromStructType(currentField.Type, metadataMap, componentType)
+			_ = GetMetadataInfoFromStructType(currentField.Type, metadataMap, componentType) //nolint:errcheck // legacy behavior preserved
 			continue
 		}
 		var fieldName string

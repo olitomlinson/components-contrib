@@ -31,6 +31,16 @@ authenticationProfiles:
         sensitive: true
         description: |
           The OAuth Client Secret.
+      - name: oauth2ClientSecretPath
+        type: string
+        description: |
+          The path to a plain text file containing the OAuth Client Secret.
+        example: "/path/to/oauth2/client_secret.txt"
+      - name: oauth2CredentialsFile
+        type: string
+        description: |
+          The path to a JSON file containing both client_id and client_secret.
+        example: "/path/to/oauth2/credentials.json"
       - name: oauth2TokenCAPEM
         type: string
         description: |
@@ -58,6 +68,16 @@ metadata:
     description: "Address of the Pulsar broker."
     example: |
       "localhost:6650", "http://pulsar-pj54qwwdpz4b-pulsar.ap-sg.public.pulsar.com:8080"
+  - name: listenerName
+    type: string
+    description: |
+      Configures the listener name the Pulsar client sends to the broker for connection redirects.
+      Brokers with `advertisedListeners` resolve the redirect target using the matching named listener,
+      enabling cross-network topologies (multi-cluster, internal/external endpoints) without a Pulsar proxy.
+    example: '"external"'
+    url:
+      title: "Pulsar Multiple Advertised Listeners"
+      url: "https://pulsar.apache.org/docs/3.0.x/concepts-multiple-advertised-listeners/"
   - name: consumerID
     type: string
     description: "Used to set the subscription name or consumer ID."
@@ -108,6 +128,32 @@ metadata:
     type: number
     default: '"131072" (128 KB)'
     example: '"131072"'
+  - name: compressionType
+    type: string
+    description: |
+      Sets the compression type for messages sent by the producer.
+      Compression can help reduce message size and improve throughput for large messages.
+    default: '"none"'
+    example: '"lz4"'
+    allowedValues:
+      - none
+      - lz4
+      - zlib
+      - zstd
+    url:
+      title: "Pulsar Message Compression"
+      url: "https://pulsar.apache.org/docs/3.0.x/concepts-messaging/#compression"
+  - name: compressionLevel
+    type: string
+    description: |
+      Sets the compression level when compressionType is enabled.
+      Higher compression levels provide better compression ratios but require more CPU resources.
+    default: '"default"'
+    example: '"faster"'
+    allowedValues:
+      - default
+      - faster
+      - better
   - name: publicKey
     type: string
     description: |
@@ -157,6 +203,16 @@ metadata:
           {"name": "Name","type": "string"}
         ]
       }
+  - name: "<topic-name>.rawschema"
+    type: bool
+    description: |
+      When set to "true", registers the user-provided schema as-is with the Pulsar Schema Registry
+      instead of wrapping it in a CloudEvents envelope schema. Applies to both Avro (.avroschema) and
+      JSON (.jsonschema) schema topics. Callers must also publish messages with rawPayload=true to
+      send events without a CloudEvents envelope. Use this for topics that are intended to exclusively
+      receive raw domain payloads.
+    default: 'false'
+    example: '"true", "false"'
   - name: "<topic-name>.jsonschema"
     type: string
     description: |
@@ -171,6 +227,18 @@ metadata:
           {"name": "Name","type": "string"}
         ]
       }
+  - name: processMode
+    type: string
+    description: |
+      Controls whether messages are processed synchronously or asynchronously.
+      In sync mode, messages are handled one at a time in order.
+      In async mode, up to maxConcurrentHandlers messages are processed concurrently.
+      Can be overridden per subscription via subscription metadata.
+    default: '"async"'
+    example: '"sync"'
+    allowedValues:
+      - sync
+      - async
   - name: maxConcurrentHandlers
     type: number
     description: |
@@ -216,9 +284,32 @@ metadata:
   - name: subscribeMode
     type: string
     description: |
-      Subscription mode indicates the cursor belongs to "durable" type or "non_durable" type, durable subscription retains messages and persists the current position. 
+      Subscription mode indicates the cursor belongs to "durable" type or "non_durable" type, durable subscription retains messages and persists the current position.
     default: '"durable"'
     example: '"durable"'
-    url: 
+    url:
       title: "Pulsar SubscriptionMode"
       url: "https://pkg.go.dev/github.com/apache/pulsar-client-go/pulsar#SubscriptionMode"
+  - name: topicsPattern
+    type: string
+    description: |
+      A regular expression used to subscribe to all topics whose name matches the pattern within the
+      configured tenant and namespace, instead of a single explicit topic. When set, it takes precedence
+      over the subscription's topic, and Pulsar auto-discovers new matching topics over time
+      (see autoDiscoveryPeriod). The expression is matched against the local topic name within the
+      resolved persistent/non-persistent tenant/namespace scope. Can be set on the component (applies to
+      all subscriptions) or overridden per subscription via subscription metadata. Messages are delivered
+      to the application tagged with the concrete topic they arrived on, not the pattern.
+    example: '"orders-.*", "event-.+-v2"'
+    url:
+      title: "Pulsar Pattern Subscriptions"
+      url: "https://pulsar.apache.org/docs/3.0.x/client-libraries-go/#use-regular-expressions"
+  - name: autoDiscoveryPeriod
+    type: duration
+    description: |
+      When topicsPattern is set, controls how often Pulsar re-evaluates the pattern to pick up newly
+      created (or removed) matching topics. The component default is "0", which lets the Pulsar client
+      use its own default interval (currently 1m). Has no effect unless topicsPattern is set. Can be
+      overridden per subscription via subscription metadata.
+    default: '"0"'
+    example: '"30s", "5m"'

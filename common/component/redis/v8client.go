@@ -16,6 +16,7 @@ package redis
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"strings"
 	"time"
 
@@ -75,7 +76,7 @@ func (c v8Client) DoRead(ctx context.Context, args ...interface{}) (interface{},
 func (c v8Client) ConfigurationSubscribe(ctx context.Context, args *ConfigurationSubscribeArgs) {
 	// enable notify-keyspace-events by redis Set command
 	// only subscribe to generic and string keyspace events
-	c.DoWrite(ctx, "CONFIG", "SET", "notify-keyspace-events", "Kg$xe")
+	_ = c.DoWrite(ctx, "CONFIG", "SET", "notify-keyspace-events", "Kg$xe") //nolint:errcheck // legacy behavior preserved
 
 	var p *v8.PubSub
 	if args.IsAllKeysChannel {
@@ -106,8 +107,8 @@ func (c v8Client) Get(ctx context.Context, key string) (string, error) {
 	return c.client.Get(ctx, key).Result()
 }
 
-func (c v8Client) GetNilValueError() RedisError {
-	return RedisError(v8.Nil.Error())
+func (c v8Client) IsNilValueError(err error) bool {
+	return errors.Is(err, v8.Nil)
 }
 
 func (c v8Client) Context() context.Context {
@@ -205,13 +206,18 @@ func (c v8Client) XAck(ctx context.Context, stream string, group string, message
 }
 
 func (c v8Client) XReadGroupResult(ctx context.Context, group string, consumer string, streams []string, count int64, block time.Duration) ([]RedisXStream, error) {
-	var readCtx context.Context
+	readCtx := ctx
 	if c.readTimeout > 0 {
-		timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(c.readTimeout))
+		// A blocking read is answered by the server after up to `block`, so the deadline has to
+		// cover that wait plus the read timeout. A deadline of just readTimeout expires together
+		// with BLOCK and turns an idle read into an i/o timeout.
+		timeout := time.Duration(c.readTimeout)
+		if block > 0 {
+			timeout += block
+		}
+		timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		readCtx = timeoutCtx
-	} else {
-		readCtx = ctx
 	}
 	res, err := c.client.XReadGroup(readCtx,
 		&v8.XReadGroupArgs{
@@ -268,6 +274,25 @@ func (c v8Client) XPendingExtResult(ctx context.Context, stream string, group st
 	return redisXPendingExts, nil
 }
 
+func (c v8Client) XClaimJustIDResult(ctx context.Context, stream string, group string, consumer string, minIdleTime time.Duration, messageIDs []string) ([]string, error) {
+	var readCtx context.Context
+	if c.readTimeout > 0 {
+		timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(c.readTimeout))
+		defer cancel()
+		readCtx = timeoutCtx
+	} else {
+		readCtx = ctx
+	}
+
+	return c.client.XClaimJustID(readCtx, &v8.XClaimArgs{
+		Stream:   stream,
+		Group:    group,
+		Consumer: consumer,
+		MinIdle:  minIdleTime,
+		Messages: messageIDs,
+	}).Result()
+}
+
 func (c v8Client) XClaimResult(ctx context.Context, stream string, group string, consumer string, minIdleTime time.Duration, messageIDs []string) ([]RedisXMessage, error) {
 	var readCtx context.Context
 	if c.readTimeout > 0 {
@@ -316,10 +341,34 @@ func (c v8Client) TTLResult(ctx context.Context, key string) (time.Duration, err
 	return c.client.TTL(writeCtx, key).Result()
 }
 
-func (c v8Client) AuthACL(ctx context.Context, username, password string) error {
-	pipeline := c.client.Pipeline()
-	statusCmd := pipeline.AuthACL(ctx, username, password)
-	return statusCmd.Err()
+// v8OnConnect authenticates each new connection with a fresh token, or returns
+// nil when token authentication is not enabled. go-redis v8 has no credentials
+// provider, and it runs SELECT before OnConnect, so callers zero the DB option
+// and the hook selects db after AUTH. It is not used for failover, because
+// FailoverOptions copies OnConnect onto Sentinel connections.
+func (s *Settings) v8OnConnect(db int) func(ctx context.Context, cn *v8.Conn) error {
+	creds := s.credentialsProvider()
+	if creds == nil {
+		return nil
+	}
+	return func(ctx context.Context, cn *v8.Conn) error {
+		username, token, err := creds(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = cn.Pipelined(ctx, func(pipe v8.Pipeliner) error {
+			if username == "" {
+				pipe.Auth(ctx, token)
+			} else {
+				pipe.AuthACL(ctx, username, token)
+			}
+			if db > 0 {
+				pipe.Select(ctx, db)
+			}
+			return nil
+		})
+		return err
+	}
 }
 
 func newV8FailoverClient(s *Settings) (RedisClient, error) {
@@ -350,7 +399,7 @@ func newV8FailoverClient(s *Settings) (RedisClient, error) {
 
 	if s.EnableTLS {
 		opts.TLSConfig = &tls.Config{
-			InsecureSkipVerify: s.EnableTLS, //nolint:gosec
+			InsecureSkipVerify: s.InsecureSkipTLSVerify, //nolint:gosec
 		}
 		err := s.SetCertificate(func(cert *tls.Certificate) {
 			opts.TLSConfig.Certificates = []tls.Certificate{*cert}
@@ -360,9 +409,12 @@ func newV8FailoverClient(s *Settings) (RedisClient, error) {
 		}
 	}
 
-	if s.RedisType == ClusterType {
+	// If multiple sentinel addresses are provided, split them regardless of RedisType.
+	if strings.Contains(s.Host, ",") {
 		opts.SentinelAddrs = strings.Split(s.Host, ",")
+	}
 
+	if s.RedisType == ClusterType {
 		return v8Client{
 			client:       v8.NewFailoverClusterClient(opts),
 			readTimeout:  s.ReadTimeout,
@@ -400,11 +452,12 @@ func newV8Client(s *Settings) (RedisClient, error) {
 			PoolTimeout:        time.Duration(s.PoolTimeout),
 			IdleCheckFrequency: time.Duration(s.IdleCheckFrequency),
 			IdleTimeout:        time.Duration(s.IdleTimeout),
+			OnConnect:          s.v8OnConnect(0),
 		}
 		/* #nosec */
 		if s.EnableTLS {
 			options.TLSConfig = &tls.Config{
-				InsecureSkipVerify: s.EnableTLS,
+				InsecureSkipVerify: s.InsecureSkipTLSVerify,
 			}
 			err := s.SetCertificate(func(cert *tls.Certificate) {
 				options.TLSConfig.Certificates = []tls.Certificate{*cert}
@@ -440,11 +493,14 @@ func newV8Client(s *Settings) (RedisClient, error) {
 		IdleCheckFrequency: time.Duration(s.IdleCheckFrequency),
 		IdleTimeout:        time.Duration(s.IdleTimeout),
 	}
+	if options.OnConnect = s.v8OnConnect(s.DB); options.OnConnect != nil {
+		options.DB = 0
+	}
 
 	/* #nosec */
 	if s.EnableTLS {
 		options.TLSConfig = &tls.Config{
-			InsecureSkipVerify: s.EnableTLS,
+			InsecureSkipVerify: s.InsecureSkipTLSVerify,
 		}
 		err := s.SetCertificate(func(cert *tls.Certificate) {
 			options.TLSConfig.Certificates = []tls.Certificate{*cert}

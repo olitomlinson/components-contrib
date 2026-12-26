@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,59 +30,10 @@ import (
 	daprmetadata "github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/state"
 	"github.com/dapr/components-contrib/state/query"
-	"github.com/dapr/components-contrib/state/utils"
 	"github.com/dapr/kit/logger"
-	"github.com/dapr/kit/ptr"
 )
 
 const (
-	setDefaultQuery = `
-	local etag = redis.pcall("HGET", KEYS[1], "version");
-	if type(etag) == "table" then
-	  redis.call("DEL", KEYS[1]);
-	end;
-	local fwr = redis.pcall("HGET", KEYS[1], "first-write");
-	if not etag or type(etag)=="table" or etag == "" or etag == ARGV[1] or (not fwr and ARGV[1] == "0") then
-	  redis.call("HSET", KEYS[1], "data", ARGV[2]);
-	  if ARGV[3] == "0" then
-	    redis.call("HSET", KEYS[1], "first-write", 0);
-	  end;
-	  return redis.call("HINCRBY", KEYS[1], "version", 1)
-	else
-	  return error("failed to set key " .. KEYS[1])
-	end`
-	delDefaultQuery = `
-	local etag = redis.pcall("HGET", KEYS[1], "version");
-	if not etag or type(etag)=="table" or etag == ARGV[1] or etag == "" or ARGV[1] == "0" then
-	  return redis.call("DEL", KEYS[1])
-	else
-	  return error("failed to delete " .. KEYS[1])
-	end`
-	setJSONQuery = `
-	local etag = redis.pcall("JSON.GET", KEYS[1], ".version");
-	if type(etag) == "table" then
-	  redis.call("JSON.DEL", KEYS[1]);
-	end;
-	if not etag or type(etag)=="table" or etag == "" then
-	  etag = ARGV[1];
-	end;
-	local fwr = redis.pcall("JSON.GET", KEYS[1], ".first-write");
-	if etag == ARGV[1] or ((not fwr or type(fwr) == "table") and ARGV[1] == "0") then
-	  redis.call("JSON.SET", KEYS[1], "$", ARGV[2]);
-	  if ARGV[3] == "0" then
-	    redis.call("JSON.SET", KEYS[1], ".first-write", 0);
-	  end;
-	  return redis.call("JSON.SET", KEYS[1], ".version", (etag+1))
-	else
-	  return error("failed to set key " .. KEYS[1])
-	end`
-	delJSONQuery = `
-	local etag = redis.pcall("JSON.GET", KEYS[1], ".version");
-	if not etag or type(etag)=="table" or etag == ARGV[1] or etag == "" or ARGV[1] == "0" then
-	  return redis.call("JSON.DEL", KEYS[1])
-	else
-	  return error("failed to delete " .. KEYS[1])
-	end`
 	connectedSlavesReplicas  = "connected_slaves:"
 	infoReplicationDelimiter = "\r\n"
 	ttlInSeconds             = "ttlInSeconds"
@@ -161,9 +113,9 @@ func (r *StateStore) Init(ctx context.Context, metadata state.Metadata) error {
 // Features returns the features available in this state store.
 func (r *StateStore) Features() []state.Feature {
 	if r.clientHasJSON {
-		return []state.Feature{state.FeatureETag, state.FeatureTransactional, state.FeatureTTL, state.FeatureQueryAPI}
+		return []state.Feature{state.FeatureETag, state.FeatureTransactional, state.FeatureTTL, state.FeatureQueryAPI, state.FeatureKeysLike}
 	} else {
-		return []state.Feature{state.FeatureETag, state.FeatureTransactional, state.FeatureTTL}
+		return []state.Feature{state.FeatureETag, state.FeatureTransactional, state.FeatureTTL, state.FeatureKeysLike}
 	}
 }
 
@@ -203,17 +155,12 @@ func (r *StateStore) Delete(ctx context.Context, req *state.DeleteRequest) error
 		return err
 	}
 
-	if !req.HasETag() {
-		req.ETag = ptr.Of("0")
-	}
-
-	if req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType && r.clientHasJSON {
-		err = r.client.DoWrite(ctx, "EVAL", delJSONQuery, 1, req.Key, *req.ETag)
-	} else {
-		err = r.client.DoWrite(ctx, "EVAL", delDefaultQuery, 1, req.Key, *req.ETag)
-	}
+	op, err := deleteOp(req)
 	if err != nil {
-		return state.NewETagError(state.ETagMismatch, err)
+		return err
+	}
+	if err = r.evalOps(ctx, []multiOp{op}); err != nil {
+		return wrapUntyped(err, "failed to delete key %s: %w", req.Key)
 	}
 
 	return nil
@@ -222,6 +169,9 @@ func (r *StateStore) Delete(ctx context.Context, req *state.DeleteRequest) error
 func (r *StateStore) directGet(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
 	res, err := r.client.DoRead(ctx, "GET", req.Key)
 	if err != nil {
+		if r.client.IsNilValueError(err) {
+			return &state.GetResponse{}, nil
+		}
 		return nil, err
 	}
 
@@ -239,6 +189,9 @@ func (r *StateStore) directGet(ctx context.Context, req *state.GetRequest) (*sta
 func (r *StateStore) getDefault(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
 	res, err := r.client.DoRead(ctx, "HGETALL", req.Key) // Prefer values with ETags
 	if err != nil {
+		if r.client.IsNilValueError(err) {
+			return &state.GetResponse{}, nil
+		}
 		return r.directGet(ctx, req) // Falls back to original get for backward compats.
 	}
 	if res == nil {
@@ -272,6 +225,9 @@ func (r *StateStore) getDefault(ctx context.Context, req *state.GetRequest) (*st
 func (r *StateStore) getJSON(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
 	res, err := r.client.DoRead(ctx, "JSON.GET", req.Key)
 	if err != nil {
+		if r.client.IsNilValueError(err) {
+			return &state.GetResponse{}, nil
+		}
 		return nil, err
 	}
 
@@ -326,52 +282,13 @@ func (r *StateStore) Set(ctx context.Context, req *state.SetRequest) error {
 	if err != nil {
 		return err
 	}
-	ver, err := r.parseETag(req)
+	isJSON := req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType && r.clientHasJSON
+	op, err := r.setOp(req, isJSON)
 	if err != nil {
 		return err
 	}
-	ttl, err := r.parseTTL(req)
-	if err != nil {
-		return fmt.Errorf("failed to parse ttl from metadata: %w", err)
-	}
-	// apply global TTL
-	if ttl == nil {
-		ttl = r.clientSettings.TTLInSeconds
-	}
-
-	firstWrite := 1
-	if req.Options.Concurrency == state.FirstWrite {
-		firstWrite = 0
-	}
-
-	if req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType && r.clientHasJSON {
-		bt, _ := utils.Marshal(&jsonEntry{Data: req.Value}, r.json.Marshal)
-		err = r.client.DoWrite(ctx, "EVAL", setJSONQuery, 1, req.Key, ver, bt, firstWrite)
-	} else {
-		bt, _ := utils.Marshal(req.Value, r.json.Marshal)
-		err = r.client.DoWrite(ctx, "EVAL", setDefaultQuery, 1, req.Key, ver, bt, firstWrite)
-	}
-
-	if err != nil {
-		if req.HasETag() {
-			return state.NewETagError(state.ETagMismatch, err)
-		}
-
-		return fmt.Errorf("failed to set key %s: %w", req.Key, err)
-	}
-
-	if ttl != nil && *ttl > 0 {
-		err = r.client.DoWrite(ctx, "EXPIRE", req.Key, *ttl)
-		if err != nil {
-			return fmt.Errorf("failed to set key %s ttl: %w", req.Key, err)
-		}
-	}
-
-	if ttl != nil && *ttl <= 0 {
-		err = r.client.DoWrite(ctx, "PERSIST", req.Key)
-		if err != nil {
-			return fmt.Errorf("failed to persist key %s: %w", req.Key, err)
-		}
+	if err = r.evalOps(ctx, []multiOp{op}); err != nil {
+		return wrapUntyped(err, "failed to set key %s: %w", req.Key)
 	}
 
 	if req.Options.Consistency == state.Strong && r.replicas > 0 {
@@ -386,63 +303,15 @@ func (r *StateStore) Set(ctx context.Context, req *state.SetRequest) error {
 
 // Multi performs a transactional operation. succeeds only if all operations succeed, and fails if one or more operations fail.
 func (r *StateStore) Multi(ctx context.Context, request *state.TransactionalStateRequest) error {
-	if r.suppressActorStateStoreWarning.CompareAndSwap(false, true) {
-		r.logger.Warn("Redis does not support transaction rollbacks and should not be used in production as an actor state store.")
+	if r.isCluster() && r.suppressActorStateStoreWarning.CompareAndSwap(false, true) {
+		r.logger.Warn("On Redis Cluster a transaction is atomic only when all its keys share a hash tag, otherwise an etag mismatch can leave other slots' writes applied.")
 	}
 
-	// Check if the entire transaction is using JSON based on the transactional request's metadata
-	isJSON := request.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType && r.clientHasJSON
-
-	pipe := r.client.TxPipeline()
-	for _, o := range request.Operations {
-		switch req := o.(type) {
-		case state.SetRequest:
-			ver, err := r.parseETag(&req)
-			if err != nil {
-				return err
-			}
-			ttl, err := r.parseTTL(&req)
-			if err != nil {
-				return fmt.Errorf("failed to parse ttl from metadata: %w", err)
-			}
-			// apply global TTL
-			if ttl == nil {
-				ttl = r.clientSettings.TTLInSeconds
-			}
-			var bt []byte
-			isReqJSON := isJSON ||
-				(len(req.Metadata) > 0 && req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType)
-			if isReqJSON {
-				bt, _ = utils.Marshal(&jsonEntry{Data: req.Value}, r.json.Marshal)
-				pipe.Do(ctx, "EVAL", setJSONQuery, 1, req.Key, ver, bt)
-			} else {
-				bt, _ = utils.Marshal(req.Value, r.json.Marshal)
-				pipe.Do(ctx, "EVAL", setDefaultQuery, 1, req.Key, ver, bt)
-			}
-			if ttl != nil && *ttl > 0 {
-				pipe.Do(ctx, "EXPIRE", req.Key, *ttl)
-			}
-			if ttl != nil && *ttl <= 0 {
-				pipe.Do(ctx, "PERSIST", req.Key)
-			}
-
-		case state.DeleteRequest:
-			if !req.HasETag() {
-				req.ETag = ptr.Of("0")
-			}
-			isReqJSON := isJSON ||
-				(len(req.Metadata) > 0 && req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType)
-			if isReqJSON {
-				pipe.Do(ctx, "EVAL", delJSONQuery, 1, req.Key, *req.ETag)
-			} else {
-				pipe.Do(ctx, "EVAL", delDefaultQuery, 1, req.Key, *req.ETag)
-			}
-		}
+	ops, err := r.buildMultiOps(request)
+	if err != nil {
+		return err
 	}
-
-	err := pipe.Exec(ctx)
-
-	return err
+	return r.execMulti(ctx, ops)
 }
 
 func (r *StateStore) registerSchemas(ctx context.Context) error {
@@ -465,19 +334,43 @@ func (r *StateStore) registerSchemas(ctx context.Context) error {
 	return nil
 }
 
-func (r *StateStore) getKeyVersion(vals []interface{}) (data string, version *string, err error) {
-	seenData := false
-	seenVersion := false
-	for i := 0; i < len(vals); i += 2 {
-		field, _ := strconv.Unquote(fmt.Sprintf("%q", vals[i]))
-		switch field {
-		case "data":
-			data, _ = strconv.Unquote(fmt.Sprintf("%q", vals[i+1]))
-			seenData = true
-		case "version":
-			versionVal, _ := strconv.Unquote(fmt.Sprintf("%q", vals[i+1]))
-			version = ptr.Of(versionVal)
-			seenVersion = true
+func (r *StateStore) getKeyVersion(vals []any) (data string, version *string, err error) {
+	var seenData, seenVersion bool
+
+	// step by 2: key, value. we only expect string or byte slice
+	for i := 0; i+1 < len(vals); i += 2 {
+		switch key := vals[i].(type) {
+		case string:
+			switch key {
+			case "data":
+				if s, ok := toString(vals[i+1]); ok {
+					data = s
+					seenData = true
+				}
+			case "version":
+				if s, ok := toString(vals[i+1]); ok {
+					version = &s
+					seenVersion = true
+				}
+			}
+		case []byte:
+			switch string(key) {
+			case "data":
+				if s, ok := toString(vals[i+1]); ok {
+					data = s
+					seenData = true
+				}
+			case "version":
+				if s, ok := toString(vals[i+1]); ok {
+					version = &s
+					seenVersion = true
+				}
+			}
+		}
+
+		// Early exit once both values have been found
+		if seenData && seenVersion {
+			break
 		}
 	}
 	if !seenData || !seenVersion {
@@ -485,6 +378,17 @@ func (r *StateStore) getKeyVersion(vals []interface{}) (data string, version *st
 	}
 
 	return data, version, nil
+}
+
+func toString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case []byte:
+		return string(x), true // some allocation here unless we go to unsafe: return unsafe.String(unsafe.SliceData(x), len(x)), true
+	default:
+		return "", false
+	}
 }
 
 func (r *StateStore) parseETag(req *state.SetRequest) (int, error) {
@@ -549,6 +453,144 @@ func (r *StateStore) Close() error {
 
 func (r *StateStore) GetComponentMetadata() (metadataInfo daprmetadata.MetadataMap) {
 	settingsStruct := rediscomponent.Settings{}
-	daprmetadata.GetMetadataInfoFromStructType(reflect.TypeOf(settingsStruct), &metadataInfo, daprmetadata.StateStoreType)
+	_ = daprmetadata.GetMetadataInfoFromStructType(reflect.TypeOf(settingsStruct), &metadataInfo, daprmetadata.StateStoreType)
 	return
+}
+
+func (r *StateStore) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	if len(req.Pattern) == 0 {
+		return nil, state.ErrKeysLikeEmptyPattern
+	}
+
+	glob, err := likeToRedisGlob(req.Pattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid pattern: %w", err)
+	}
+
+	// --- 1) Gather ALL matching keys (finish the SCAN) ---
+	cursor := "0"
+	keys := make([]string, 0, 256)
+
+	for {
+		res, err := r.client.DoRead(ctx, "SCAN", cursor, "MATCH", glob, "COUNT", 1000)
+		if err != nil {
+			return nil, fmt.Errorf("redis SCAN failed: %w", err)
+		}
+		if res == nil {
+			break
+		}
+
+		arr, ok := res.([]any)
+		if !ok || len(arr) != 2 {
+			return nil, errors.New("unexpected SCAN response")
+		}
+
+		// next cursor
+		if s, ok := toString(arr[0]); ok {
+			cursor = s
+		} else {
+			return nil, errors.New("unexpected SCAN cursor type")
+		}
+
+		// keys
+		switch ks := arr[1].(type) {
+		case []any:
+			for _, v := range ks {
+				if s, ok := toString(v); ok {
+					keys = append(keys, s)
+				}
+			}
+		case []string:
+			keys = append(keys, ks...)
+		default:
+			if s, ok := toString(arr[1]); ok && s != "" {
+				keys = append(keys, s)
+			}
+		}
+
+		if cursor == "0" {
+			break
+		}
+	}
+
+	// --- 2) Stable deterministic order ---
+	sort.Strings(keys)
+
+	// --- 3) Offset-based pagination ---
+	var pageSize uint32
+	if req.PageSize != nil && *req.PageSize > 0 {
+		pageSize = *req.PageSize
+	}
+
+	start := 0
+	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
+		if off, err := strconv.Atoi(*req.ContinuationToken); err == nil && off >= 0 {
+			start = off
+		}
+	}
+
+	if start > len(keys) {
+		start = len(keys)
+	}
+	end := len(keys)
+	if pageSize > 0 {
+		//nolint:gosec
+		if rem := len(keys) - start; rem > 0 && uint32(rem) > pageSize {
+			//nolint:gosec
+			end = start + int(pageSize)
+		}
+	}
+
+	page := keys[start:end]
+
+	var cont *string
+	if end < len(keys) {
+		next := strconv.Itoa(end)
+		cont = &next
+	}
+
+	return &state.KeysLikeResponse{
+		Keys:              page,
+		ContinuationToken: cont,
+	}, nil
+}
+
+func likeToRedisGlob(pat string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(pat))
+
+	escaped := false
+	for _, r := range pat {
+		if escaped {
+			switch r {
+			case '%', '_', '\\', '*', '?', '[', ']':
+				b.WriteByte('\\')
+				b.WriteRune(r)
+			default:
+				if r == '*' || r == '?' || r == '[' {
+					b.WriteByte('\\')
+				}
+				b.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '%':
+			b.WriteByte('*')
+		case '_':
+			b.WriteByte('?')
+		case '*', '?', '[':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if escaped {
+		b.WriteString(`\\`)
+	}
+	return b.String(), nil
 }

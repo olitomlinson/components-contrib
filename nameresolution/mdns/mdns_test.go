@@ -16,6 +16,8 @@ package mdns
 import (
 	"fmt"
 	"math"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -123,6 +125,8 @@ func TestInitRegisterDuplicate(t *testing.T) {
 }
 
 func TestResolver(t *testing.T) {
+	skipOnMacOSCI(t)
+
 	// arrange
 	resolver := NewResolver(logger.NewLogger("test")).(*Resolver)
 	defer resolver.Close()
@@ -145,6 +149,8 @@ func TestResolver(t *testing.T) {
 }
 
 func TestResolverClose(t *testing.T) {
+	skipOnMacOSCI(t)
+
 	// arrange
 	resolver := NewResolver(logger.NewLogger("test")).(*Resolver)
 	md := nr.Metadata{Instance: nr.Instance{
@@ -172,6 +178,8 @@ func TestResolverClose(t *testing.T) {
 }
 
 func TestResolverMultipleInstances(t *testing.T) {
+	skipOnMacOSCI(t)
+
 	// arrange
 	resolver := NewResolver(logger.NewLogger("test")).(*Resolver)
 	defer resolver.Close()
@@ -220,9 +228,10 @@ func TestResolverMultipleInstances(t *testing.T) {
 		addr, err := resolver.ResolveID(t.Context(), request)
 		require.NoError(t, err)
 		require.Contains(t, []string{instanceAPQDN, instanceBPQDN}, addr)
-		if addr == instanceAPQDN {
+		switch addr {
+		case instanceAPQDN:
 			instanceACount.Add(1)
-		} else if addr == instanceBPQDN {
+		case instanceBPQDN:
 			instanceBCount.Add(1)
 		}
 	}
@@ -243,13 +252,15 @@ func TestResolverNotFound(t *testing.T) {
 	// assert
 	expectedError := "couldn't find service: testAppIDNotFound"
 	require.EqualErrorf(t, err, expectedError, "Error should be: %v, got %v", expectedError, err)
-	assert.Equal(t, "", pt)
+	assert.Empty(t, pt)
 }
 
 // TestResolverConcurrency is used to run concurrent tests in
 // series as they rely on a shared mDNS server on the host
 // machine.
 func TestResolverConcurrency(t *testing.T) {
+	skipOnMacOSCI(t)
+
 	tt := []struct {
 		name string
 		test func(t *testing.T)
@@ -360,11 +371,12 @@ func ResolverConcurrencyFound(t *testing.T) {
 
 			var appID string
 			r := i % 3
-			if r == 0 {
+			switch r {
+			case 0:
 				appID = "testAppA"
-			} else if r == 1 {
+			case 1:
 				appID = "testAppB"
-			} else {
+			default:
 				appID = "testAppC"
 			}
 			request := nr.ResolveRequest{ID: appID}
@@ -374,11 +386,12 @@ func ResolverConcurrencyFound(t *testing.T) {
 			elapsed := time.Since(start)
 			// assert
 			require.NoError(t, err)
-			if r == 0 {
+			switch r {
+			case 0:
 				assert.Equal(t, appABPQDN, pt)
-			} else if r == 1 {
+			case 1:
 				assert.Equal(t, appBBPQDN, pt)
-			} else if r == 2 {
+			case 2:
 				assert.Equal(t, appCBPQDN, pt)
 			}
 
@@ -408,11 +421,12 @@ func ResolverConcurrencyNotFound(t *testing.T) {
 
 			var appID string
 			r := idx % 3
-			if r == 0 {
+			switch r {
+			case 0:
 				appID = "testAppA"
-			} else if r == 1 {
+			case 1:
 				appID = "testAppB"
-			} else {
+			default:
 				appID = "testAppC"
 			}
 			request := nr.ResolveRequest{ID: appID}
@@ -425,7 +439,7 @@ func ResolverConcurrencyNotFound(t *testing.T) {
 			// assert
 			expectedError := "couldn't find service: " + appID
 			require.EqualErrorf(t, err, expectedError, "Error should be: %v, got %v", expectedError, err)
-			assert.Equal(t, "", pt)
+			assert.Empty(t, pt)
 			assert.Less(t, elapsed, 2*time.Second) // browse timeout is 1 second, so we expect an error shortly after.
 		}()
 	}
@@ -739,5 +753,16 @@ func TestUnion(t *testing.T) {
 			}
 		}
 		require.Len(t, tt.expected, matches)
+	}
+}
+
+// skipOnMacOSCI skips tests that need mDNS multicast on GitHub-hosted macOS
+// runners. macOS 15 blocks multicast for processes without the Local Network
+// permission, which those runners cannot grant:
+// https://github.com/actions/runner-images/issues/10924
+func skipOnMacOSCI(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "darwin" && os.Getenv("CI") != "" {
+		t.Skip("mDNS multicast is blocked on GitHub-hosted macOS runners")
 	}
 }

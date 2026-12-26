@@ -110,17 +110,12 @@ func GenerateMetadataAnalyzer(contribRoot string, componentFolders []string, out
 			if methodFinderErr == nil {
 				methodFound = true
 			}
-		case "workflows":
-			method, methodFinderErr = getConstructorMethod("workflows.Workflow", parsedFile)
-			if methodFinderErr == nil {
-				methodFound = true
-			}
 		case "configuration":
 			method, methodFinderErr = getConstructorMethod("configuration.Store", parsedFile)
 			if methodFinderErr == nil {
 				methodFound = true
 			}
-		case "crypto":
+		case "cryptography":
 			method, methodFinderErr = getConstructorMethod("contribCrypto.SubtleCrypto", parsedFile)
 			if methodFinderErr == nil {
 				methodFound = true
@@ -135,7 +130,23 @@ func GenerateMetadataAnalyzer(contribRoot string, componentFolders []string, out
 			if methodFinderErr == nil {
 				methodFound = true
 			}
+		case "search":
+			method, methodFinderErr = getConstructorMethod("search.Search", parsedFile)
+			if methodFinderErr == nil {
+				methodFound = true
+			}
+		case "vector":
+			method, methodFinderErr = getConstructorMethod("vector.Vector", parsedFile)
+			if methodFinderErr == nil {
+				methodFound = true
+			}
+		case "binarystore":
+			method, methodFinderErr = getConstructorMethod("binarystore.BinaryStore", parsedFile)
+			if methodFinderErr == nil {
+				methodFound = true
+			}
 		}
+		// TODO: add conversation, nameresolution
 
 		if methodFound {
 			pkgs[packageName] = PkgInfo{
