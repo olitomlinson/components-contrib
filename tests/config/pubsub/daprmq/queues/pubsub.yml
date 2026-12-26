@@ -7,8 +7,8 @@ spec:
   version: v1
   metadata:
     - name: httpEndpoint
-      value: http://localhost:8002
+      value: http://localhost:15000
     - name: grpcEndpoint
-      value: localhost:8102
+      value: localhost:15001
     - name: pollInterval
       value: 100ms
