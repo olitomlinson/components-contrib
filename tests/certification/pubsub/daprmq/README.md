@@ -5,9 +5,9 @@ the test process, against a DaprMQ server in Docker.
 
 ## Running
 
-The DaprMQ API image must exist locally. Build it from the dapr-mq repo with
-`./build-and-test.sh --skip-tests`, which tags it `daprmq-api:test`, or name another image in
-`DAPRMQ_API_IMAGE`. Then, from `tests/certification`:
+The DaprMQ server is the released image `ghcr.io/olitomlinson/daprmq:0.0.0-alpha.10`. To test
+another build, name it in `DAPRMQ_API_IMAGE`; dapr-mq's `./build-and-test.sh --skip-tests` builds
+one tagged `daprmq-api:test`. From `tests/certification`:
 
 ```sh
 go test -v -count=1 -timeout 30m ./pubsub/daprmq/

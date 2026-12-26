@@ -15,7 +15,7 @@ limitations under the License.
 // of every size and form, buffer and claimToken modes, retries, dead-lettering, TTL, bulk, the app's
 // own CloudEvents, raw payloads, topic fan-out, gRPC apps, streaming subscriptions, ordering, load,
 // and a sidecar restart. DaprMQ runs in Docker (docker-compose.yml); its API image is
-// DAPRMQ_API_IMAGE, by default daprmq-api:test as dapr-mq's build-and-test.sh builds it.
+// DAPRMQ_API_IMAGE, by default the released ghcr.io/olitomlinson/daprmq:0.0.0-alpha.10.
 package daprmq_test
 
 import (

@@ -290,7 +290,7 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/natefinch/lumberjack v2.0.0+incompatible // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
-	github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.9 // indirect
+	github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.10 // indirect
 	github.com/open-policy-agent/opa v1.4.2 // indirect
 	github.com/opentracing/opentracing-go v1.2.0 // indirect
 	github.com/openzipkin/zipkin-go v0.4.3 // indirect
@@ -411,6 +411,3 @@ replace github.com/dapr/components-contrib => ../../
 // kitex's bthrift apache adapter only compiles against thrift v0.13.0
 // (newer versions added context.Context to TProtocol methods).
 replace github.com/apache/thrift => github.com/apache/thrift v0.13.0
-
-// Temporary: the typed-items DaprMQ Go SDK, until it is tagged.
-replace github.com/olitomlinson/dapr-mq/sdks/go => ../../../dapr-mq/sdks/go

@@ -111,7 +111,7 @@ require (
 	github.com/nats-io/nats-server/v2 v2.15.1
 	github.com/nats-io/nats.go v1.53.1
 	github.com/nats-io/nkeys v0.4.16
-	github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.9
+	github.com/olitomlinson/dapr-mq/sdks/go v0.0.0-alpha.10
 	github.com/open-policy-agent/opa v1.4.2
 	github.com/oracle/coherence-go-client/v2 v2.3.1
 	github.com/oracle/oci-go-sdk/v54 v54.0.0
@@ -525,5 +525,3 @@ replace github.com/apache/thrift => github.com/apache/thrift v0.13.0
 // Don't commit with this uncommented!
 //
 // replace github.com/dapr/kit => ../kit
-
-replace github.com/olitomlinson/dapr-mq/sdks/go => ../dapr-mq/sdks/go

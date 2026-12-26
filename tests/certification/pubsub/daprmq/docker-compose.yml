@@ -1,6 +1,6 @@
 # DaprMQ for the certification tests: Postgres for actor state, Azurite for the Binary Store that
 # offloaded payloads go to, Dapr placement and scheduler, and the DaprMQ API with its own sidecar.
-# The API image is DAPRMQ_API_IMAGE, by default daprmq-api:test as dapr-mq's build-and-test.sh builds it.
+# The API image is DAPRMQ_API_IMAGE, by default the released ghcr.io/olitomlinson/daprmq:0.0.0-alpha.10.
 services:
   postgres-db:
     image: mirror.gcr.io/library/postgres:16.2-alpine
@@ -18,7 +18,7 @@ services:
     image: ghcr.io/dapr/dapr:1.19.1
     command: ./scheduler --port 50006 --etcd-data-dir /tmp/dapr-scheduler
   api-server:
-    image: ${DAPRMQ_API_IMAGE:-daprmq-api:test}
+    image: ${DAPRMQ_API_IMAGE:-ghcr.io/olitomlinson/daprmq:0.0.0-alpha.10}
     ports:
       - "15000:5000"
       - "15001:5001"
