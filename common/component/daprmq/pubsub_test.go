@@ -16,8 +16,8 @@ package daprmq
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -231,7 +231,7 @@ func TestSingleConcurrencyHandlesOneMessageAtATime(t *testing.T) {
 	fake := daprmqtest.New()
 	ps := newTestComponent(t, fake, map[string]string{"concurrencyMode": "single"})
 	for i := range 5 {
-		fake.Enqueue("orders", jsonItem(fmt.Sprint(i)))
+		fake.Enqueue("orders", jsonItem(strconv.Itoa(i)))
 	}
 
 	var mu sync.Mutex
