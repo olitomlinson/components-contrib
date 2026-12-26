@@ -489,6 +489,23 @@ const components = {
             'common/component/azure/servicebus',
         ],
     },
+    'pubsub.daprmq.queues': {
+        conformance: true,
+        conformanceSetup: 'conformance-pubsub.daprmq-setup.sh',
+        // One certification suite covers both DaprMQ components.
+        certification: true,
+        certificationTestPath: 'pubsub/daprmq',
+        sourcePkg: [
+            'pubsub/daprmq/queues',
+            'pubsub/daprmq/topics',
+            'common/component/daprmq',
+        ],
+    },
+    'pubsub.daprmq.topics': {
+        conformance: true,
+        conformanceSetup: 'conformance-pubsub.daprmq-setup.sh',
+        sourcePkg: ['pubsub/daprmq/topics', 'common/component/daprmq'],
+    },
     'pubsub.gcp.pubsub': {
         certification: true,
         requireTerraform: true,

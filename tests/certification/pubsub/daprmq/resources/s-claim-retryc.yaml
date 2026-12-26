@@ -1,0 +1,10 @@
+apiVersion: dapr.io/v2alpha1
+kind: Subscription
+metadata:
+  name: s-claim-retryc
+spec:
+  pubsubname: claim
+  topic: retryc
+  routes:
+    default: /retry-once
+scopes: [appa]

@@ -1,0 +1,12 @@
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: cap
+spec:
+  type: pubsub.daprmq.queues
+  version: v1
+  metadata:
+    - name: httpEndpoint
+      value: http://localhost:15000
+    - name: grpcEndpoint
+      value: localhost:15001

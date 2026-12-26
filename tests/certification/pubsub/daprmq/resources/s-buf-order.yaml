@@ -1,0 +1,12 @@
+apiVersion: dapr.io/v2alpha1
+kind: Subscription
+metadata:
+  name: s-buf-order
+spec:
+  pubsubname: buf
+  topic: order
+  routes:
+    default: /ok
+  metadata:
+    concurrencyMode: "single"
+scopes: [appa]

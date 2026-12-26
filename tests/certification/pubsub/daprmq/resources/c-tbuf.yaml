@@ -1,0 +1,14 @@
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: tbuf
+spec:
+  type: pubsub.daprmq.topics
+  version: v1
+  metadata:
+    - name: httpEndpoint
+      value: http://localhost:15000
+    - name: grpcEndpoint
+      value: localhost:15001
+    - name: maxBufferedPayloadBytes
+      value: "16777216"

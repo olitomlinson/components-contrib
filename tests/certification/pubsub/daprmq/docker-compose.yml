@@ -1,0 +1,42 @@
+# DaprMQ for the certification tests: Postgres for actor state, Azurite for the Binary Store that
+# offloaded payloads go to, Dapr placement and scheduler, and the DaprMQ API with its own sidecar.
+# The API image is DAPRMQ_API_IMAGE, by default the released ghcr.io/olitomlinson/daprmq:0.0.0-alpha.10.
+services:
+  postgres-db:
+    image: mirror.gcr.io/library/postgres:16.2-alpine
+    environment:
+      POSTGRES_DB: actor_state
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: test_password
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.37.0
+    command: azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --skipApiVersionCheck --loose
+  dapr-placement:
+    image: ghcr.io/dapr/dapr:1.19.1
+    command: ./placement -port 50005
+  dapr-scheduler:
+    image: ghcr.io/dapr/dapr:1.19.1
+    command: ./scheduler --port 50006 --etcd-data-dir /tmp/dapr-scheduler
+  api-server:
+    image: ${DAPRMQ_API_IMAGE:-ghcr.io/olitomlinson/daprmq:0.0.0-alpha.10}
+    ports:
+      - "15000:5000"
+      - "15001:5001"
+    environment:
+      ASPNETCORE_URLS: http://+:5000
+      REGISTER_ACTORS: "true"
+      DAPR_HTTP_ENDPOINT: http://dapr-sidecar:3500
+      DAPR_GRPC_ENDPOINT: http://dapr-sidecar:50001
+      Logging__LogLevel__Default: Warning
+      QUEUE_ACTOR_TYPE_NAME: QueueActor
+      HTTP_SINK_ACTOR_TYPE_NAME: HttpSinkActor
+  dapr-sidecar:
+    image: ghcr.io/dapr/daprd:1.19.1
+    command: >
+      ./daprd --app-id daprmq-api --app-channel-address api-server --app-port 5000
+      --dapr-http-port 3500 --dapr-grpc-port 50001
+      --placement-host-address dapr-placement:50005 --scheduler-host-address dapr-scheduler:50006
+      --resources-path /components --config /components/config.yaml --max-body-size 16Mi
+    volumes:
+      - ./server:/components:ro
+    depends_on: [postgres-db, azurite, dapr-placement, dapr-scheduler, api-server]
